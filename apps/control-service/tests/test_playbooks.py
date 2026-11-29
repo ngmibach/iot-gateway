@@ -2,25 +2,30 @@
 
 from __future__ import annotations
 
+import re
 import unittest
 
 from actions.csr import generate_client_key_and_csr
+from actions.device_control import (
+    block_device_publish,
+    purge_device_kafka,
+    unblock_device_publish,
+)
 from actions.playbooks import (
     clear_logs,
     register_device,
     unregister_device,
     update_acl,
-    update_allowlist_ips,
 )
 from actions.ssh import CommandResult
 from tests.cert_helpers import local_self_sign_for_tests
 from tests.fake_ssh import FakeSSH
 
-ROOT = "/opt/iot-gateway"
-ACL = f"{ROOT}/mosquitto/config/acl"
-PW = f"{ROOT}/mosquitto/config/passwords"
-IPS = f"{ROOT}/haproxy/allowed-ips.txt"
-CA = f"{ROOT}/certs/ca.crt"
+INSTALL = "/opt/iot-gateway-agent"
+DATA = "/var/lib/iot-gateway-agent"
+ACL = f"{DATA}/mosquitto/acl"
+PW = f"{DATA}/mosquitto/passwords"
+CA = f"{DATA}/certs/ca.crt"
 
 BASE_ACL = """user nodered
 topic readwrite #
@@ -37,25 +42,34 @@ BASE_PW = """nodered:$7$1000$aaa$bbb
 sensor1:$7$1000$ccc$ddd
 """
 
-BASE_IPS = "10.0.0.1\n172.22.0.0/16\n"
-
 
 def _base_files() -> dict[str, str]:
     return {
         ACL: BASE_ACL,
         PW: BASE_PW,
-        IPS: BASE_IPS,
         CA: "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n",
-        f"{ROOT}/certs/ca.key": "-----BEGIN ENCRYPTED PRIVATE KEY-----\nX\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        f"{DATA}/certs/ca.key": "-----BEGIN ENCRYPTED PRIVATE KEY-----\nX\n-----END ENCRYPTED PRIVATE KEY-----\n",
     }
+
+
+def _openssl_out_path(cmd: str) -> str | None:
+    """Extract ``-out`` path from a (possibly sudo-wrapped, shlex-quoted) openssl cmd."""
+    normalized = cmd.replace("'\"'\"'", "'")
+    match = re.search(r"-out\s+'([^']+)'", normalized)
+    if match:
+        return match.group(1)
+    match = re.search(r"-out\s+(\S+)", normalized)
+    if match:
+        return match.group(1).strip("'\"")
+    return None
 
 
 def _register_ok_handler(ssh: FakeSSH, signed_pem: bytes):
     def run_handler(cmd: str) -> CommandResult:
         if "openssl x509 -req" in cmd:
-            parts = cmd.split()
-            out_path = parts[parts.index("-out") + 1].strip("'")
-            ssh.files[out_path] = signed_pem
+            out_path = _openssl_out_path(cmd)
+            if out_path:
+                ssh.files[out_path] = signed_pem
         return CommandResult(argv=cmd, exit_code=0, stdout="", stderr="")
 
     return run_handler
@@ -81,16 +95,59 @@ class TestRegisterDevice(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(result.status, "ok")
         self.assertIn("user sensor9\n", ssh.read_text(ACL))
-        self.assertIn("sensor9:$7$1000$", ssh.read_text(PW))
+        self.assertIn("sensor9:$7$101$", ssh.read_text(PW))
         self.assertNotIn("hunter2", ssh.read_text(PW))
-        self.assertIn("10.0.0.9", ssh.read_text(IPS))
         self.assertIsNotNone(result.cert_bundle)
         self.assertTrue(any(k.startswith(ACL + ".bak.") for k in ssh.files))
-        self.assertTrue(any("restart mosquitto" in c for c in ssh.commands))
-        self.assertTrue(any("docker kill -s HUP" in c for c in ssh.commands))
+        self.assertTrue(any("systemctl reload mosquitto" in c for c in ssh.commands))
+        self.assertFalse(any("docker" in c for c in ssh.commands))
+        self.assertFalse(any("haproxy" in c for c in ssh.commands))
         self.assertFalse(any("mosquitto_passwd" in c for c in ssh.commands))
         self.assertTrue(any("iotgw-ca-pass-" in p for p in ssh.unlinked))
         self.assertTrue(any("iotgw-csr-" in p for p in ssh.unlinked))
+        self.assertEqual(result.details.get("mosquitto"), "reload")
+        # Mosquitto secrets install via /tmp + sudo mv (Install-style).
+        self.assertTrue(
+            any(
+                "sudo" in c and "mv" in c and "/mosquitto/acl" in c
+                for c in ssh.commands
+            )
+        )
+        self.assertTrue(
+            any(
+                "sudo" in c and "chown mosquitto:mosquitto" in c
+                for c in ssh.commands
+            )
+        )
+
+    def test_register_with_sudo_password_passes_stdin(self) -> None:
+        ssh = FakeSSH(_base_files())
+        mat = generate_client_key_and_csr("sensor9")
+        signed = local_self_sign_for_tests(mat)
+        ssh._run_handler = _register_ok_handler(ssh, signed.client_crt_pem)
+
+        result = register_device(
+            ssh,  # type: ignore[arg-type]
+            user_id="sensor9",
+            password="hunter2xx",
+            ip="10.0.0.9",
+            topic_rw="sensors/sensor9/#",
+            ca_passphrase="correct-horse",
+            key_material=mat,
+            sudo_password="pi-sudo-secret",
+        )
+        self.assertTrue(result.ok)
+        self.assertIn("user sensor9\n", ssh.read_text(ACL))
+        self.assertTrue(
+            any(
+                stdin == "pi-sudo-secret"
+                for stdin in ssh.stdins
+                if stdin is not None
+            )
+        )
+        self.assertTrue(
+            any("sudo -S -p '' -- sh -c" in c for c in ssh.commands)
+        )
 
     def test_register_upserts_existing_user(self) -> None:
         ssh = FakeSSH(_base_files())
@@ -125,13 +182,16 @@ class TestRegisterDevice(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("reserved", result.message)
 
-    def test_register_compensates_on_allowlist_failure(self) -> None:
+    def test_register_compensates_on_password_write_failure(self) -> None:
         ssh = FakeSSH(_base_files())
         original_acl = ssh.read_text(ACL)
         original_pw = ssh.read_text(PW)
 
         def boom_write(path: str, content: str, *, mode: int = 0o644) -> None:
-            if path == IPS:
+            # Secrets now stage under /tmp/iotgw-mosq-passwords-* before sudo mv.
+            if path == PW or (
+                path.startswith("/tmp/iotgw-mosq-passwords-")
+            ):
                 raise RuntimeError("disk full")
             FakeSSH.write_text(ssh, path, content, mode=mode)
 
@@ -148,17 +208,20 @@ class TestRegisterDevice(unittest.TestCase):
         self.assertEqual(ssh.read_text(ACL), original_acl)
         self.assertEqual(ssh.read_text(PW), original_pw)
 
-    def test_register_mosquitto_restart_degraded_no_rollback(self) -> None:
+    def test_register_mosquitto_reload_degraded_no_rollback(self) -> None:
         ssh = FakeSSH(_base_files())
         mat = generate_client_key_and_csr("sensor9")
         signed = local_self_sign_for_tests(mat)
 
         def run_handler(cmd: str) -> CommandResult:
             if "openssl x509 -req" in cmd:
-                out_path = cmd.split()[cmd.split().index("-out") + 1].strip("'")
-                ssh.files[out_path] = signed.client_crt_pem
+                out_path = _openssl_out_path(cmd)
+                if out_path:
+                    ssh.files[out_path] = signed.client_crt_pem
                 return CommandResult(argv=cmd, exit_code=0, stdout="", stderr="")
-            if "restart mosquitto" in cmd:
+            if "systemctl reload mosquitto" in cmd:
+                return CommandResult(argv=cmd, exit_code=1, stdout="", stderr="no")
+            if "systemctl restart mosquitto" in cmd:
                 return CommandResult(argv=cmd, exit_code=1, stdout="", stderr="boom")
             return CommandResult(argv=cmd, exit_code=0, stdout="", stderr="")
 
@@ -176,21 +239,20 @@ class TestRegisterDevice(unittest.TestCase):
         self.assertEqual(result.status, "degraded")
         self.assertIn("user sensor9\n", ssh.read_text(ACL))
         self.assertIn("sensor9:$7$", ssh.read_text(PW))
-        self.assertIn("10.0.0.9", ssh.read_text(IPS))
+        self.assertIn("mosquitto reload failed", result.message)
 
-    def test_register_haproxy_failure_degraded_no_mosquitto_rollback(self) -> None:
+    def test_register_reload_falls_back_to_restart(self) -> None:
         ssh = FakeSSH(_base_files())
         mat = generate_client_key_and_csr("sensor9")
         signed = local_self_sign_for_tests(mat)
 
         def run_handler(cmd: str) -> CommandResult:
             if "openssl x509 -req" in cmd:
-                out_path = cmd.split()[cmd.split().index("-out") + 1].strip("'")
-                ssh.files[out_path] = signed.client_crt_pem
+                out_path = _openssl_out_path(cmd)
+                if out_path:
+                    ssh.files[out_path] = signed.client_crt_pem
                 return CommandResult(argv=cmd, exit_code=0, stdout="", stderr="")
-            if "docker kill -s HUP" in cmd:
-                return CommandResult(argv=cmd, exit_code=1, stdout="", stderr="no")
-            if "restart haproxy" in cmd:
+            if "systemctl reload mosquitto" in cmd:
                 return CommandResult(argv=cmd, exit_code=1, stdout="", stderr="no")
             return CommandResult(argv=cmd, exit_code=0, stdout="", stderr="")
 
@@ -205,9 +267,9 @@ class TestRegisterDevice(unittest.TestCase):
             key_material=mat,
         )
         self.assertTrue(result.ok)
-        self.assertEqual(result.status, "degraded")
-        self.assertIn("allow-list may be stale", result.message)
-        self.assertIn("user sensor9\n", ssh.read_text(ACL))
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.details.get("mosquitto"), "restart")
+        self.assertTrue(any("systemctl restart mosquitto" in c for c in ssh.commands))
 
 
 class TestUpdateAcl(unittest.TestCase):
@@ -223,43 +285,7 @@ class TestUpdateAcl(unittest.TestCase):
         text = ssh.read_text(ACL)
         self.assertIn("topic readwrite sensors/sensor1/new\n", text)
         self.assertNotIn("topic read alerts/+\n", text)
-        self.assertTrue(any("restart mosquitto" in c for c in ssh.commands))
-
-
-class TestAllowlist(unittest.TestCase):
-    def test_add_and_remove(self) -> None:
-        ssh = FakeSSH(_base_files())
-        result = update_allowlist_ips(
-            ssh,  # type: ignore[arg-type]
-            add_ips="10.0.0.5,10.0.0.1",
-            remove_ips=["172.22.0.0/16"],
-        )
-        self.assertTrue(result.ok)
-        text = ssh.read_text(IPS)
-        self.assertIn("10.0.0.5", text)
-        self.assertIn("10.0.0.1", text)
-        self.assertNotIn("172.22.0.0/16", text)
-
-    def test_remove_all(self) -> None:
-        ssh = FakeSSH(_base_files())
-        result = update_allowlist_ips(ssh, remove_all=True)  # type: ignore[arg-type]
-        self.assertTrue(result.ok)
-        self.assertEqual(ssh.read_text(IPS), "")
-
-    def test_hup_fallback_to_restart(self) -> None:
-        ssh = FakeSSH(_base_files())
-
-        def run_handler(cmd: str) -> CommandResult:
-            if "docker kill -s HUP" in cmd:
-                return CommandResult(argv=cmd, exit_code=1, stdout="", stderr="no")
-            return CommandResult(argv=cmd, exit_code=0, stdout="", stderr="")
-
-        ssh._run_handler = run_handler
-        result = update_allowlist_ips(ssh, add_ips=["10.0.0.8"])  # type: ignore[arg-type]
-        self.assertTrue(result.ok)
-        self.assertEqual(result.details.get("haproxy"), "restart")
-        self.assertTrue(any("restart haproxy" in c for c in ssh.commands))
-        self.assertFalse(any("down -v" in c for c in ssh.commands))
+        self.assertTrue(any("systemctl reload mosquitto" in c for c in ssh.commands))
 
 
 class TestUnregister(unittest.TestCase):
@@ -269,9 +295,8 @@ class TestUnregister(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertNotIn("user sensor1\n", ssh.read_text(ACL))
         self.assertNotIn("sensor1:", ssh.read_text(PW))
-        self.assertIn("10.0.0.1", ssh.read_text(IPS))
 
-    def test_unregister_with_ip(self) -> None:
+    def test_unregister_with_ip_flag_is_noop_for_files(self) -> None:
         ssh = FakeSSH(_base_files())
         result = unregister_device(
             ssh,  # type: ignore[arg-type]
@@ -280,49 +305,108 @@ class TestUnregister(unittest.TestCase):
             remove_ip=True,
         )
         self.assertTrue(result.ok)
-        self.assertNotIn("10.0.0.1", ssh.read_text(IPS))
+        self.assertEqual(result.details.get("removed_ip"), "10.0.0.1")
+        self.assertNotIn("user sensor1\n", ssh.read_text(ACL))
+        self.assertFalse(any("haproxy" in c for c in ssh.commands))
 
-    def test_unregister_haproxy_failure_no_acl_restore(self) -> None:
+
+class TestDeviceControl(unittest.TestCase):
+    def test_block_removes_readwrite(self) -> None:
+        ssh = FakeSSH(_base_files())
+        result = block_device_publish(
+            ssh,  # type: ignore[arg-type]
+            user_id="sensor1",
+            topic_rw_hint="sensors/sensor1/#",
+        )
+        self.assertTrue(result.ok)
+        text = ssh.read_text(ACL)
+        self.assertNotIn("topic readwrite sensors/sensor1/#\n", text)
+        self.assertIn("topic read alerts/+\n", text)
+        self.assertIn("user sensor1\n", text)
+        self.assertTrue(any("systemctl reload mosquitto" in c for c in ssh.commands))
+
+    def test_block_already_blocked_is_ok(self) -> None:
+        ssh = FakeSSH(_base_files())
+        first = block_device_publish(
+            ssh,  # type: ignore[arg-type]
+            user_id="sensor1",
+            topic_rw_hint="sensors/sensor1/#",
+        )
+        self.assertTrue(first.ok)
+        second = block_device_publish(
+            ssh,  # type: ignore[arg-type]
+            user_id="sensor1",
+            topic_rw_hint="sensors/sensor1/#",
+        )
+        self.assertTrue(second.ok)
+        self.assertTrue((second.details or {}).get("already_blocked"))
+
+    def test_unblock_restores_readwrite(self) -> None:
+        ssh = FakeSSH(_base_files())
+        block_device_publish(
+            ssh,  # type: ignore[arg-type]
+            user_id="sensor1",
+            topic_rw_hint="sensors/sensor1/#",
+        )
+        result = unblock_device_publish(
+            ssh,  # type: ignore[arg-type]
+            user_id="sensor1",
+            topic_rw="sensors/sensor1/#",
+            topic_r="alerts/+",
+        )
+        self.assertTrue(result.ok)
+        text = ssh.read_text(ACL)
+        self.assertIn("topic readwrite sensors/sensor1/#\n", text)
+        self.assertIn("topic read alerts/+\n", text)
+
+    def test_purge_kafka_delete_and_recreate(self) -> None:
         ssh = FakeSSH(_base_files())
 
         def run_handler(cmd: str) -> CommandResult:
-            if "restart mosquitto" in cmd:
-                return CommandResult(argv=cmd, exit_code=0, stdout="", stderr="")
-            if "docker kill -s HUP" in cmd or "restart haproxy" in cmd:
-                return CommandResult(argv=cmd, exit_code=1, stdout="", stderr="fail")
+            if "kafka-topics.sh" in cmd and "test -x" in cmd:
+                return CommandResult(argv=cmd, exit_code=0, stdout="OK\n", stderr="")
             return CommandResult(argv=cmd, exit_code=0, stdout="", stderr="")
 
         ssh._run_handler = run_handler
-        result = unregister_device(
+        result = purge_device_kafka(
             ssh,  # type: ignore[arg-type]
             user_id="sensor1",
-            ip="10.0.0.1",
-            remove_ip=True,
+            topic="sensor.sensor1",
+            retention_bytes=1024,
         )
         self.assertTrue(result.ok)
-        self.assertEqual(result.status, "degraded")
-        self.assertNotIn("user sensor1\n", ssh.read_text(ACL))
-        self.assertNotIn("sensor1:", ssh.read_text(PW))
-        # IP file change kept (stale allow-list vs haproxy)
-        self.assertNotIn("10.0.0.1", ssh.read_text(IPS))
+        self.assertEqual((result.details or {}).get("topic"), "sensor.sensor1")
+        joined = "\n".join(ssh.commands)
+        self.assertIn("--delete --topic", joined)
+        self.assertIn("--create --if-not-exists --topic", joined)
+
+    def test_purge_kafka_missing_broker(self) -> None:
+        ssh = FakeSSH(_base_files())
+
+        def run_handler(cmd: str) -> CommandResult:
+            if "kafka-topics.sh" in cmd and "test -x" in cmd:
+                return CommandResult(argv=cmd, exit_code=1, stdout="", stderr="missing")
+            return CommandResult(argv=cmd, exit_code=0, stdout="", stderr="")
+
+        ssh._run_handler = run_handler
+        result = purge_device_kafka(ssh, user_id="sensor1")  # type: ignore[arg-type]
+        self.assertFalse(result.ok)
+        self.assertTrue((result.details or {}).get("kafka_missing"))
 
 
 class TestClearLogs(unittest.TestCase):
     def test_clear_logs(self) -> None:
         files = _base_files()
         log_paths = [
-            f"{ROOT}/mosquitto/log/mosquitto.log",
-            f"{ROOT}/nodered/data/logs/sensor_data.log",
-            f"{ROOT}/haproxy/logs/haproxy.log",
-            f"{ROOT}/logs/gateway-state.log",
-            f"{ROOT}/logs/ids-alerts.log",
+            f"{DATA}/mosquitto/log/mosquitto.log",
+            f"{DATA}/logs/sensor_data.log",
         ]
         for p in log_paths:
             files[p] = "old log data\n"
         ssh = FakeSSH(files)
         result = clear_logs(ssh)  # type: ignore[arg-type]
         self.assertTrue(result.ok)
-        self.assertEqual(len(result.details["truncated"]), 5)
+        self.assertEqual(len(result.details["truncated"]), 2)
         for p in log_paths:
             self.assertEqual(ssh.read_text(p), "")
 
@@ -330,7 +414,13 @@ class TestClearLogs(unittest.TestCase):
 class TestValidation(unittest.TestCase):
     def test_bad_ip(self) -> None:
         ssh = FakeSSH(_base_files())
-        result = update_allowlist_ips(ssh, add_ips=["not-an-ip"])  # type: ignore[arg-type]
+        result = register_device(
+            ssh,  # type: ignore[arg-type]
+            user_id="sensor9",
+            password="x",
+            ip="not-an-ip",
+            ca_passphrase="secret",
+        )
         self.assertFalse(result.ok)
 
 

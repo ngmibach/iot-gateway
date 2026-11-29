@@ -1,12 +1,3 @@
-monitoring/data/
-
-gateway/mosquitto/data/
-gateway/mosquitto/log/
-gateway/nodered/data/logs/
-gateway/nodered/data/*.backup
-gateway/nodered/data/.config.*
-gateway/haproxy/logs/haproxy.log
-gateway/logs/gateway-state.log
 *.crt
 *.key
 *.csr
@@ -22,3 +13,5 @@ apps/desktop/src-tauri/target/
 apps/desktop/build/
 apps/desktop/dist/
 .venv/
+assets/presentation/Copy of Thesis_Presentation.pdf
+assets/presentation/Copy of Thesis_Presentation.pptx

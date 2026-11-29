@@ -3,141 +3,566 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>IoT Gateway — Actions</title>
+  <title>IoT Gateway — Control Plane</title>
   <link rel="stylesheet" href="wizard.css" />
 </head>
-<body>
+<body data-page="actions">
   <header>
     <div>
-      <h1>Actions</h1>
-      <div class="sub">
-        <a href="wizard.html">Setup</a>
-        ·
-        <a href="monitoring.html">Monitoring</a>
-      </div>
+      <h1>Control Plane</h1>
+      <div class="sub">Registration · View · Simulate · Control</div>
     </div>
     <div id="hdr-status"></div>
   </header>
   <main>
     <section class="panel">
-      <h2>Control service</h2>
       <div class="row">
-        <label for="ctrl-url">API base</label>
-        <input id="ctrl-url" placeholder="http://127.0.0.1:9137" />
-      </div>
-      <div class="row">
-        <label for="ctrl-token">API token</label>
-        <input id="ctrl-token" type="password" autocomplete="off" placeholder="optional X-API-Token" />
-      </div>
-      <div class="row">
-        <button class="secondary" id="btn-ping">Ping /health</button>
-        <button class="secondary" id="btn-load-gw">Refresh gateways</button>
         <label for="gw-select">Gateway</label>
         <select id="gw-select"></select>
+        <button type="button" class="secondary" id="btn-load-gw">Refresh</button>
       </div>
       <div id="ctrl-msg"></div>
     </section>
 
     <nav class="tabs" id="action-tabs">
-      <button type="button" data-action="register" class="active">Register</button>
-      <button type="button" data-action="devices">Devices</button>
-      <button type="button" data-action="unregister">Unregister</button>
-      <button type="button" data-action="rotate-server">Rotate server</button>
-      <button type="button" data-action="rotate-ca">Rotate CA</button>
+      <button type="button" data-action="register" class="active">Registration</button>
+      <button type="button" data-action="view">View</button>
+      <button type="button" data-action="simulate">Simulate</button>
+      <button type="button" data-action="control">Control</button>
     </nav>
 
     <section class="panel action-panel" data-action="register" id="panel-register">
-      <h2>Register device</h2>
-      <p>Whitelist + ACL + mTLS client cert via FastAPI. Bundle is one-time download (≤5 min).</p>
-      <div class="row">
-        <label for="reg-user">USER_ID *</label>
-        <input id="reg-user" placeholder="sensor5" />
+      <h2>Sensor registration</h2>
+      <p class="muted">Find a real sensor on the gateway, or create a test sensor.</p>
+
+      <div id="reg-find">
+        <div class="row reg-path-actions">
+          <button type="button" class="primary" id="btn-find-sensor">Find sensor</button>
+          <button type="button" class="secondary" id="btn-create-fake">Create fake sensor</button>
+          <span id="scan-badge"></span>
+        </div>
+        <div class="note-box hidden" id="scan-msg"></div>
       </div>
-      <div class="row">
-        <label for="reg-pass">Password *</label>
-        <input id="reg-pass" type="password" autocomplete="off" placeholder="min 8 chars" />
+
+      <div id="reg-results" class="hidden">
+        <h3>Found devices</h3>
+        <ul class="host-list" id="host-list"></ul>
+        <div class="row">
+          <button type="button" class="secondary" id="btn-manual-ip">Enter IP manually</button>
+        </div>
       </div>
-      <div class="row">
-        <label for="reg-ip">USER_IP *</label>
-        <input id="reg-ip" placeholder="192.168.1.60" />
+
+      <div id="reg-form" class="hidden">
+        <h3>Sensor</h3>
+        <div class="row">
+          <label for="reg-ip">
+            Device IP
+            <span class="field-help" tabindex="0" aria-label="What is Device IP?">?
+              <span class="field-help-tip">Address from Find sensor on this gateway.</span>
+            </span>
+          </label>
+          <input id="reg-ip" readonly />
+        </div>
+        <div class="row">
+          <label for="reg-user">
+            Device ID
+            <span class="field-help" tabindex="0" aria-label="What is Device ID?">?
+              <span class="field-help-tip">Name for this sensor in MQTT and the app.</span>
+            </span>
+          </label>
+          <input id="reg-user" autocomplete="off" placeholder="sensor5" />
+        </div>
+        <div class="row">
+          <label for="reg-pass">
+            Password
+            <span class="field-help" tabindex="0" aria-label="What is Password?">?
+              <span class="field-help-tip">MQTT password for this sensor (min 8 characters).</span>
+            </span>
+          </label>
+          <input id="reg-pass" type="password" autocomplete="off" />
+        </div>
+        <div class="row">
+          <label for="reg-topic-rw">
+            Topic RW
+            <span class="field-help" tabindex="0" aria-label="What is Topic RW?">?
+              <span class="field-help-tip">Topic the sensor may publish and subscribe.</span>
+            </span>
+          </label>
+          <input id="reg-topic-rw" placeholder="sensors/sensor5/#" />
+        </div>
+        <div class="row">
+          <label for="reg-topic-r">
+            Topic R
+            <span class="field-help" tabindex="0" aria-label="What is Topic R?">?
+              <span class="field-help-tip">Optional read-only topic for this sensor.</span>
+            </span>
+          </label>
+          <input id="reg-topic-r" placeholder="alerts/+" />
+        </div>
+        <div id="reg-ca-block" class="hidden">
+          <div class="row">
+            <input type="checkbox" id="reg-ca-auto" checked />
+            <label for="reg-ca-auto" style="min-width:auto">
+              Generate CA passphrase
+              <span class="field-help" tabindex="0" aria-label="What is Generate CA passphrase?">?
+                <span class="field-help-tip">Creates a signing password when none is saved yet. Uses the sudo password saved at Install when available.</span>
+              </span>
+            </label>
+          </div>
+          <div class="row" id="reg-ca-sudo-row">
+            <label for="reg-ca-sudo">
+              Sudo password
+              <span class="field-help" tabindex="0" aria-label="What is Sudo password?">?
+                <span class="field-help-tip">Only needed if Install did not save the gateway sudo password yet. Same as the gateway login password.</span>
+              </span>
+            </label>
+            <input id="reg-ca-sudo" type="password" autocomplete="off" />
+          </div>
+          <div class="row hidden" id="reg-ca-pass-row">
+            <label for="reg-ca">
+              CA passphrase
+              <span class="field-help" tabindex="0" aria-label="What is CA passphrase?">?
+                <span class="field-help-tip">Signing password for this gateway (same as Install). Optional when Generate is on.</span>
+              </span>
+            </label>
+            <input id="reg-ca" type="password" autocomplete="off" />
+          </div>
+        </div>
+        <div class="row">
+          <button type="button" class="primary" id="btn-register">Register</button>
+        </div>
+        <div id="reg-msg"></div>
+        <div id="reg-download" class="hidden"></div>
       </div>
-      <div class="row">
-        <label for="reg-topic-rw">Topic RW</label>
-        <input id="reg-topic-rw" placeholder="sensors/sensor5/#" />
+
+      <div id="fake-form" class="hidden">
+        <h3>Fake sensor</h3>
+        <p class="muted">Creates a stopped test sensor on this gateway. Certificates are managed by this app. Open Simulate to Start it and set rate/payload.</p>
+        <div class="row">
+          <label for="fake-user">
+            Device ID
+            <span class="field-help" tabindex="0" aria-label="What is Device ID?">?
+              <span class="field-help-tip">Name for this test sensor in MQTT and the app.</span>
+            </span>
+          </label>
+          <input id="fake-user" autocomplete="off" placeholder="fake1" />
+        </div>
+        <div class="row">
+          <label for="fake-pass">
+            Password
+            <span class="field-help" tabindex="0" aria-label="What is Password?">?
+              <span class="field-help-tip">MQTT password for this sensor (min 8 characters).</span>
+            </span>
+          </label>
+          <input id="fake-pass" type="password" autocomplete="off" />
+        </div>
+        <div class="row">
+          <label for="fake-topic-rw">
+            Topic RW
+            <span class="field-help" tabindex="0" aria-label="What is Topic RW?">?
+              <span class="field-help-tip">Topic the sensor may publish and subscribe.</span>
+            </span>
+          </label>
+          <input id="fake-topic-rw" placeholder="sensors/fake1/#" />
+        </div>
+        <div class="row">
+          <label for="fake-topic-r">
+            Topic R
+            <span class="field-help" tabindex="0" aria-label="What is Topic R?">?
+              <span class="field-help-tip">Optional read-only topic for this sensor.</span>
+            </span>
+          </label>
+          <input id="fake-topic-r" placeholder="alerts/+" />
+        </div>
+        <div id="fake-ca-block" class="hidden">
+          <div class="row">
+            <input type="checkbox" id="fake-ca-auto" checked />
+            <label for="fake-ca-auto" style="min-width:auto">
+              Generate CA passphrase
+              <span class="field-help" tabindex="0" aria-label="What is Generate CA passphrase?">?
+                <span class="field-help-tip">Creates a signing password when none is saved yet. Uses the sudo password saved at Install when available.</span>
+              </span>
+            </label>
+          </div>
+          <div class="row" id="fake-ca-sudo-row">
+            <label for="fake-ca-sudo">
+              Sudo password
+              <span class="field-help" tabindex="0" aria-label="What is Sudo password?">?
+                <span class="field-help-tip">Only needed if Install did not save the gateway sudo password yet. Same as the gateway login password.</span>
+              </span>
+            </label>
+            <input id="fake-ca-sudo" type="password" autocomplete="off" />
+          </div>
+          <div class="row hidden" id="fake-ca-pass-row">
+            <label for="fake-ca">
+              CA passphrase
+              <span class="field-help" tabindex="0" aria-label="What is CA passphrase?">?
+                <span class="field-help-tip">Signing password for this gateway (same as Install). Optional when Generate is on.</span>
+              </span>
+            </label>
+            <input id="fake-ca" type="password" autocomplete="off" />
+          </div>
+        </div>
+        <div class="row">
+          <button type="button" class="primary" id="btn-fake-create">Create</button>
+          <button type="button" class="secondary" id="btn-fake-cancel">Cancel</button>
+        </div>
+        <div id="fake-msg"></div>
+        <div id="fake-download" class="hidden"></div>
       </div>
-      <div class="row">
-        <label for="reg-topic-r">Topic R</label>
-        <input id="reg-topic-r" placeholder="alerts/+" />
-      </div>
-      <div class="row">
-        <label for="reg-ca">CA passphrase</label>
-        <input id="reg-ca" type="password" autocomplete="off" placeholder="blank → IOTGW_CA_PASSPHRASE" />
-      </div>
-      <button class="primary" id="btn-register">Register device</button>
-      <div id="reg-msg"></div>
-      <div id="reg-download" class="hidden"></div>
     </section>
 
-    <section class="panel action-panel hidden" data-action="devices" id="panel-devices">
-      <h2>Registered devices</h2>
+    <section class="panel action-panel hidden" data-action="view" id="panel-view">
+      <h2>Registered sensors</h2>
+      <p class="muted">Select a device to review or change its settings.</p>
+
       <div class="row">
-        <button class="secondary" id="btn-refresh-devices">Refresh</button>
+        <label for="view-device">Device</label>
+        <select id="view-device"></select>
+        <button type="button" class="secondary" id="btn-refresh-view">Refresh</button>
       </div>
-      <div id="devices-table"></div>
-      <div id="devices-msg"></div>
+
+      <div id="view-empty" class="muted">No devices registered on this gateway.</div>
+
+      <div id="view-form" class="hidden">
+        <div class="row">
+          <label for="view-id">Device ID</label>
+          <input id="view-id" readonly />
+          <span id="view-type-badge" class="badge"></span>
+        </div>
+        <div class="row">
+          <label for="view-ip">Device IP</label>
+          <input id="view-ip" />
+        </div>
+        <div class="row">
+          <label for="view-topic-rw">Topic RW</label>
+          <input id="view-topic-rw" />
+        </div>
+        <div class="row">
+          <label for="view-topic-r">Topic R</label>
+          <input id="view-topic-r" />
+        </div>
+        <div class="row">
+          <label for="view-pass">Password</label>
+          <input
+            id="view-pass"
+            type="password"
+            autocomplete="off"
+            placeholder="required only when changing IP, topics, or credentials"
+          />
+        </div>
+        <div class="row">
+          <input type="checkbox" id="view-monitor" />
+          <label for="view-monitor" style="min-width:auto">Monitor this device</label>
+        </div>
+        <div class="row" id="view-fp-row">
+          <label>Fingerprint</label>
+          <span class="mono" id="view-fp">—</span>
+        </div>
+        <div class="row">
+          <label>Expires</label>
+          <span id="view-expires">—</span>
+        </div>
+        <div id="view-fake-meta" class="hidden">
+          <div class="row">
+            <label>Auto-renew</label>
+            <span id="view-auto-renew">on</span>
+          </div>
+          <div class="row">
+            <label>Last fed</label>
+            <span id="view-cert-fed">—</span>
+          </div>
+          <div class="row">
+            <button type="button" class="secondary" id="btn-open-simulate">Open Simulate</button>
+          </div>
+        </div>
+
+        <div id="view-msg"></div>
+        <div id="view-download" class="hidden"></div>
+
+        <div class="row">
+          <input type="checkbox" id="view-delete-confirm" />
+          <label for="view-delete-confirm" style="min-width:auto">
+            I am confirming that I want to delete this
+          </label>
+        </div>
+        <div class="row">
+          <input type="checkbox" id="view-remove-ip" />
+          <label for="view-remove-ip" style="min-width:auto">
+            Also remove IP from the gateway allow-list
+          </label>
+        </div>
+        <div class="row view-actions">
+          <button type="button" class="primary hidden" id="btn-view-update">Update</button>
+          <button type="button" class="secondary" id="btn-view-reissue">Re-issue cert</button>
+          <button type="button" class="danger" id="btn-view-delete" disabled>Delete</button>
+        </div>
+      </div>
     </section>
 
-    <section class="panel action-panel hidden" data-action="unregister" id="panel-unregister">
-      <h2>Unregister device</h2>
-      <p>Removes ACL + password line; optional allow-list IP removal when no other device shares it.</p>
+    <section class="panel action-panel hidden" data-action="simulate" id="panel-simulate">
+      <h2>Simulate</h2>
+      <p class="muted">Drive fake sensors on this gateway.</p>
+
       <div class="row">
-        <label for="unreg-device">Device ID *</label>
-        <input id="unreg-device" placeholder="sensor5" list="device-datalist" />
-        <datalist id="device-datalist"></datalist>
+        <label for="sim-device">Device</label>
+        <select id="sim-device"></select>
+        <button type="button" class="secondary" id="btn-refresh-sim">Refresh</button>
       </div>
-      <div class="row">
-        <input type="checkbox" id="unreg-remove-ip" />
-        <label for="unreg-remove-ip" style="min-width:auto">Also remove IP from HAProxy allow-list</label>
+
+      <div id="sim-empty" class="muted">No fake sensors on this gateway.</div>
+
+      <div id="sim-form" class="hidden">
+        <div class="row">
+          <label>Status</label>
+          <span id="sim-status-badge" class="badge warn">—</span>
+          <button type="button" class="primary" id="btn-sim-start">Start</button>
+          <button type="button" class="secondary" id="btn-sim-stop">Stop</button>
+        </div>
+        <div class="row">
+          <label for="sim-interval">
+            Send interval
+            <span class="field-help" tabindex="0" aria-label="What is Send interval?">?
+              <span class="field-help-tip">Milliseconds between published messages.</span>
+            </span>
+          </label>
+          <input id="sim-interval" type="number" min="100" step="100" value="1000" />
+        </div>
+        <div class="row">
+          <label for="sim-topic">
+            MQTT topic
+            <span class="field-help" tabindex="0" aria-label="What is MQTT topic?">?
+              <span class="field-help-tip">Publish topic for this fake sensor.</span>
+            </span>
+          </label>
+          <input id="sim-topic" autocomplete="off" placeholder="sensors/fake1/process" />
+        </div>
+        <div class="row fake-payload-row">
+          <label for="sim-payload">
+            Payload
+            <span class="field-help" tabindex="0" aria-label="What is Payload?">?
+              <span class="field-help-tip">JSON message template the test sensor publishes.</span>
+            </span>
+          </label>
+          <textarea id="sim-payload" rows="4" placeholder='{ "hello": 1 }'></textarea>
+        </div>
+
+        <fieldset class="sim-behaviors">
+          <legend>Behaviors</legend>
+          <div class="row">
+            <input type="checkbox" id="sim-omit-cert" />
+            <label for="sim-omit-cert" style="min-width:auto">Omit client certificate</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-wrong-cert" />
+            <label for="sim-wrong-cert" style="min-width:auto">Wrong client certificate</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-skip-enc" />
+            <label for="sim-skip-enc" style="min-width:auto">Skip payload encryption</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-bad-enc" />
+            <label for="sim-bad-enc" style="min-width:auto">Bad encryption</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-wrong-pass" />
+            <label for="sim-wrong-pass" style="min-width:auto">Wrong MQTT password</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-wrong-topic" />
+            <label for="sim-wrong-topic" style="min-width:auto">Wrong topic</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-key-only" />
+            <label for="sim-key-only" style="min-width:auto">Key half only</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-data-only" />
+            <label for="sim-data-only" style="min-width:auto">Data half only</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-stamp-key" />
+            <label for="sim-stamp-key" style="min-width:auto">Stamp mismatch (key)</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-stamp-data" />
+            <label for="sim-stamp-data" style="min-width:auto">Stamp mismatch (data)</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-swap-msgid" />
+            <label for="sim-swap-msgid" style="min-width:auto">Swapped message id</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-wrong-day" />
+            <label for="sim-wrong-day" style="min-width:auto">Wrong day id</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-missing-day" />
+            <label for="sim-missing-day" style="min-width:auto">Missing day material</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-schema-missing" />
+            <label for="sim-schema-missing" style="min-width:auto">Schema missing field</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-schema-type" />
+            <label for="sim-schema-type" style="min-width:auto">Schema wrong type</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-schema-extra" />
+            <label for="sim-schema-extra" style="min-width:auto">Schema extra field</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-wrong-schema" />
+            <label for="sim-wrong-schema" style="min-width:auto">Wrong schema id</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-legacy-fernet" />
+            <label for="sim-legacy-fernet" style="min-width:auto">Legacy Fernet wrapper</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="sim-ids-test-order" />
+            <label for="sim-ids-test-order" style="min-width:auto">Alternate encrypted message part order (not a flood test)</label>
+          </div>
+        </fieldset>
+
+        <div class="sim-cert-line muted" id="sim-cert-line">Cert: —</div>
+
+        <div class="row view-actions">
+          <button type="button" class="primary" id="btn-sim-apply">Apply</button>
+        </div>
+        <div id="sim-msg"></div>
       </div>
-      <button class="danger" id="btn-unregister">Unregister</button>
-      <div id="unreg-msg"></div>
     </section>
 
-    <section class="panel action-panel hidden" data-action="rotate-server" id="panel-rotate-server">
-      <h2>Rotate server cert (same CA)</h2>
-      <p>Re-issues gateway <code>server.*</code> with <code>subjectAltName=IP:…</code>. Does <strong>not</strong> rotate the CA or client certs.</p>
-      <div class="row">
-        <label for="rs-ip">Gateway IP (SAN)</label>
-        <input id="rs-ip" placeholder="blank → registry host if IP" />
-      </div>
-      <div class="row">
-        <label for="rs-ca">CA passphrase</label>
-        <input id="rs-ca" type="password" autocomplete="off" placeholder="blank → IOTGW_CA_PASSPHRASE" />
-      </div>
-      <button class="primary" id="btn-rotate-server">Rotate server cert</button>
-      <div id="rs-msg"></div>
-    </section>
+    <section class="panel action-panel hidden" data-action="control" id="panel-control">
+      <h2>Control</h2>
+      <p class="muted">
+        Choose a sensor, then use one section below. Permanent removal stays on View → Delete.
+      </p>
 
-    <section class="panel action-panel hidden" data-action="rotate-ca" id="panel-rotate-ca">
-      <h2>Rotate CA (break-glass)</h2>
-      <div class="note-box danger">New CA + server + reissue <strong>all</strong> registry device client certs. You must redistribute every bundle. Only redistribute when status is <code>ok</code> (not <code>reload_failed</code>).</div>
       <div class="row">
-        <label for="rca-ip">Gateway IP (SAN)</label>
-        <input id="rca-ip" placeholder="blank → registry host if IP" />
+        <label for="ctl-device">Device</label>
+        <select id="ctl-device"></select>
+        <button type="button" class="secondary" id="btn-refresh-ctl">Refresh</button>
       </div>
-      <div class="row">
-        <label for="rca-ca">CA passphrase</label>
-        <input id="rca-ca" type="password" autocomplete="off" placeholder="blank → IOTGW_CA_PASSPHRASE" />
+
+      <div id="ctl-empty" class="muted">No registered sensors on this gateway.</div>
+
+      <div id="ctl-form" class="hidden">
+        <div class="ctl-device-summary">
+          <div class="row">
+            <label>Type</label>
+            <span id="ctl-type-badge">—</span>
+          </div>
+          <div class="row">
+            <label>Publish</label>
+            <span id="ctl-publish-badge" class="badge">—</span>
+            <span class="muted" id="ctl-topic-line"></span>
+          </div>
+          <div class="row">
+            <label>Kafka topic</label>
+            <span class="mono" id="ctl-kafka-topic">—</span>
+          </div>
+        </div>
+
+        <div class="ctl-section" id="ctl-section-publish">
+          <h3 class="ctl-section-title">Publish control</h3>
+          <p class="muted ctl-section-help">
+            Block or allow MQTT publish for this sensor. Registration stays; only the Mosquitto ACL changes.
+          </p>
+          <div class="row view-actions">
+            <button type="button" class="danger" id="btn-ctl-block">Block publish</button>
+            <button type="button" class="primary hidden" id="btn-ctl-unblock">Allow publish</button>
+          </div>
+        </div>
+
+        <div class="ctl-section" id="ctl-section-auto-prevent">
+          <h3 class="ctl-section-title">Auto prevent</h3>
+          <p class="muted ctl-section-help">
+            When this sensor exceeds the invalid-message limit, the gateway firewall drops its IP
+            so traffic never reaches MQTT. Test sensors keep running.
+          </p>
+          <div class="row">
+            <input type="checkbox" id="ctl-ap-enabled" />
+            <label for="ctl-ap-enabled" style="min-width:auto">
+              Enable auto prevent
+              <span class="field-help" tabindex="0" aria-label="What is Auto prevent?">?
+                <span class="field-help-tip">Gateway firewall quarantine after too many invalid messages in the time window.</span>
+              </span>
+            </label>
+          </div>
+          <div class="row">
+            <label for="ctl-ap-limit">
+              Invalid message limit
+              <span class="field-help" tabindex="0" aria-label="What is Invalid message limit?">?
+                <span class="field-help-tip">How many invalid messages from this sensor in the window before quarantine.</span>
+              </span>
+            </label>
+            <input id="ctl-ap-limit" type="number" min="1" max="100000" value="10" />
+          </div>
+          <div class="row">
+            <label for="ctl-ap-window">
+              Window (minutes)
+              <span class="field-help" tabindex="0" aria-label="What is Window?">?
+                <span class="field-help-tip">Sliding time window for the invalid-message count.</span>
+              </span>
+            </label>
+            <input id="ctl-ap-window" type="number" min="1" max="1440" value="5" />
+          </div>
+          <div class="row">
+            <label>Status</label>
+            <span id="ctl-ap-status" class="badge">Off</span>
+            <span class="muted" id="ctl-ap-status-detail"></span>
+          </div>
+          <div class="row view-actions">
+            <button type="button" class="primary" id="btn-ctl-ap-save">Save auto prevent</button>
+            <button type="button" class="secondary hidden" id="btn-ctl-ap-lift">Lift quarantine</button>
+          </div>
+        </div>
+
+        <div class="ctl-section" id="ctl-section-kafka">
+          <h3 class="ctl-section-title">Clear Kafka storage</h3>
+          <p class="muted ctl-section-help">
+            Delete stored messages for this sensor’s Kafka topic. Requires Kafka running on the gateway.
+            Does not unregister the sensor.
+          </p>
+          <div class="row">
+            <input type="checkbox" id="ctl-purge-confirm" />
+            <label for="ctl-purge-confirm" style="min-width:auto">
+              I understand this deletes stored Kafka messages for this sensor
+            </label>
+          </div>
+          <div class="row view-actions">
+            <button type="button" class="danger" id="btn-ctl-purge" disabled>Clear Kafka data</button>
+          </div>
+        </div>
+
+        <div id="ctl-msg"></div>
       </div>
-      <div class="row">
-        <input type="checkbox" id="rca-confirm" />
-        <label for="rca-confirm" style="min-width:auto">I confirm break-glass CA rotation</label>
-      </div>
-      <button class="danger" id="btn-rotate-ca">Rotate CA + reissue devices</button>
-      <div id="rca-msg"></div>
-      <div id="rca-download" class="hidden"></div>
     </section>
   </main>
+
+  <div id="ca-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ca-modal-title">
+    <div class="modal-card">
+      <h2 id="ca-modal-title">Gateway CA passphrase</h2>
+      <p class="muted">
+        Used to sign sensor TLS certificates on this gateway. Saved securely; you will only be asked again if it changes.
+      </p>
+      <div class="row">
+        <label for="ca-modal-pass">CA passphrase</label>
+        <input id="ca-modal-pass" type="password" autocomplete="off" />
+      </div>
+      <div id="ca-modal-msg"></div>
+      <div class="row">
+        <button type="button" class="primary" id="btn-ca-save">Save and continue</button>
+        <button type="button" class="secondary" id="btn-ca-cancel">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app-shell.js"></script>
   <script src="actions.js"></script>
 </body>
 </html>

@@ -7,34 +7,35 @@
   <link rel="stylesheet" href="wizard.css" />
   <link rel="stylesheet" href="monitoring.css" />
 </head>
-<body>
+<body data-page="monitoring">
   <header>
     <div>
       <h1>Monitoring</h1>
-      <div class="sub">Gateway · Host · Sensors</div>
+      <div class="sub">Metric · Activities · Control Plane</div>
     </div>
     <div class="hdr-actions">
-      <a class="link" href="wizard.html">Setup Wizard</a>
       <span id="hdr-status"></span>
     </div>
   </header>
   <main class="monitoring-main">
     <div id="origin-banner" class="note-box hidden"></div>
     <div id="warn-banner" class="note-box hidden"></div>
-    <div class="row toolbar">
+    <div class="row toolbar" id="mon-toolbar">
       <label for="gateway-id">Gateway</label>
       <select id="gateway-id"></select>
       <label for="range">Range</label>
-      <select id="range">
-        <option value="15m">15m</option>
-        <option value="1h" selected>1h</option>
-        <option value="6h">6h</option>
-        <option value="24h">24h</option>
+      <select id="range" title="Time range">
+        <option value="5m">Last 5 minutes</option>
+        <option value="15m">Last 15 minutes</option>
+        <option value="30m">Last 30 minutes</option>
+        <option value="1h" selected>Last 1 hour</option>
+        <option value="3h">Last 3 hours</option>
+        <option value="6h">Last 6 hours</option>
+        <option value="12h">Last 12 hours</option>
+        <option value="24h">Last 24 hours</option>
+        <option value="7d">Last 7 days</option>
       </select>
-      <label class="chk">
-        <input type="checkbox" id="show-all" />
-        Show all Loki deviceIds
-      </label>
+      <span id="time-window" class="time-window" title="Active query window">—</span>
       <button class="secondary" id="btn-refresh">Refresh</button>
       <label class="chk">
         <input type="checkbox" id="auto-refresh" checked />
@@ -42,38 +43,249 @@
       </label>
     </div>
 
-    <nav class="steps" id="mon-tabs"></nav>
+    <!-- Tab chrome lives in the left rail (Gateway Metric / Gateway Activities). -->
+    <nav class="steps mon-subtabs hidden" id="mon-tabs" aria-hidden="true"></nav>
 
-    <section class="panel mon-panel" data-tab="gateway" id="tab-gateway">
-      <h2>Gateway Activities</h2>
-      <div class="metrics" id="gw-metrics"></div>
-      <h3>Connected sensors</h3>
-      <div class="table-wrap"><table id="gw-connected"><thead></thead><tbody></tbody></table></div>
-      <h3>Transmission delay</h3>
-      <div class="table-wrap"><table id="gw-delay"><thead></thead><tbody></tbody></table></div>
-      <div id="gw-msg" class="muted"></div>
-    </section>
+    <section class="panel mon-panel" data-tab="metric" id="tab-metric">
+      <h2>Gateway Metric</h2>
 
-    <section class="panel mon-panel hidden" data-tab="raspi" id="tab-raspi">
-      <h2>Host (Raspi) metrics</h2>
+      <h3>General Status</h3>
       <div class="metrics" id="raspi-metrics"></div>
-      <h3>CPU sparkline</h3>
-      <div id="raspi-spark" class="spark-lg"></div>
+      <div class="metrics" id="raspi-metrics-extra"></div>
+      <div class="gauge-row" id="raspi-gauges"></div>
+      <div class="fs-bar-wrap" id="raspi-fs-bar"></div>
+
+      <h3>Hardware charts</h3>
+      <div class="chart-grid">
+        <article class="chart-panel" data-chart="cpu_pct">
+          <header class="chart-head">
+            <span class="chart-title">CPU busy</span>
+            <span class="chart-unit">%</span>
+            <span class="chart-zoom" data-zoom-for="chart-cpu_pct">
+              <button type="button" class="chart-zoom-btn" data-zoom="in" title="Zoom in">+</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="out" title="Zoom out">−</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="reset" title="Reset zoom">⟲</button>
+            </span>
+          </header>
+          <div class="chart-body" id="chart-cpu_pct"></div>
+        </article>
+        <article class="chart-panel" data-chart="mem_used_pct">
+          <header class="chart-head">
+            <span class="chart-title">Memory used</span>
+            <span class="chart-unit">%</span>
+            <span class="chart-zoom" data-zoom-for="chart-mem_used_pct">
+              <button type="button" class="chart-zoom-btn" data-zoom="in" title="Zoom in">+</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="out" title="Zoom out">−</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="reset" title="Reset zoom">⟲</button>
+            </span>
+          </header>
+          <div class="chart-body" id="chart-mem_used_pct"></div>
+        </article>
+        <article class="chart-panel" data-chart="load1">
+          <header class="chart-head">
+            <span class="chart-title">Load average (1m)</span>
+            <span class="chart-unit">load</span>
+            <span class="chart-zoom" data-zoom-for="chart-load1">
+              <button type="button" class="chart-zoom-btn" data-zoom="in" title="Zoom in">+</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="out" title="Zoom out">−</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="reset" title="Reset zoom">⟲</button>
+            </span>
+          </header>
+          <div class="chart-body" id="chart-load1"></div>
+        </article>
+        <article class="chart-panel" data-chart="fs_used_pct">
+          <header class="chart-head">
+            <span class="chart-title">Root filesystem used</span>
+            <span class="chart-unit">%</span>
+            <span class="chart-zoom" data-zoom-for="chart-fs_used_pct">
+              <button type="button" class="chart-zoom-btn" data-zoom="in" title="Zoom in">+</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="out" title="Zoom out">−</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="reset" title="Reset zoom">⟲</button>
+            </span>
+          </header>
+          <div class="chart-body" id="chart-fs_used_pct"></div>
+        </article>
+        <article class="chart-panel" data-chart="net_rx_mbps">
+          <header class="chart-head">
+            <span class="chart-title">Network receive</span>
+            <span class="chart-unit">Mbps</span>
+            <span class="chart-zoom" data-zoom-for="chart-net_rx_mbps">
+              <button type="button" class="chart-zoom-btn" data-zoom="in" title="Zoom in">+</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="out" title="Zoom out">−</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="reset" title="Reset zoom">⟲</button>
+            </span>
+          </header>
+          <div class="chart-body" id="chart-net_rx_mbps"></div>
+        </article>
+        <article class="chart-panel" data-chart="net_tx_mbps">
+          <header class="chart-head">
+            <span class="chart-title">Network transmit</span>
+            <span class="chart-unit">Mbps</span>
+            <span class="chart-zoom" data-zoom-for="chart-net_tx_mbps">
+              <button type="button" class="chart-zoom-btn" data-zoom="in" title="Zoom in">+</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="out" title="Zoom out">−</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="reset" title="Reset zoom">⟲</button>
+            </span>
+          </header>
+          <div class="chart-body" id="chart-net_tx_mbps"></div>
+        </article>
+        <article class="chart-panel chart-panel-wide" data-chart="temp_c">
+          <header class="chart-head">
+            <span class="chart-title">Temperature</span>
+            <span class="chart-unit">°C</span>
+            <span class="chart-zoom" data-zoom-for="chart-temp_c">
+              <button type="button" class="chart-zoom-btn" data-zoom="in" title="Zoom in">+</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="out" title="Zoom out">−</button>
+              <button type="button" class="chart-zoom-btn" data-zoom="reset" title="Reset zoom">⟲</button>
+            </span>
+          </header>
+          <div class="chart-body" id="chart-temp_c"></div>
+        </article>
+      </div>
+
+      <h3>Applications</h3>
+      <div class="metrics" id="raspi-app-metrics"></div>
+      <div class="chart-grid chart-grid-2">
+        <article class="chart-panel" data-chart="app_activity">
+          <header class="chart-head"><span class="chart-title">Activity</span><span class="chart-unit">per min</span></header>
+          <div class="chart-body" id="chart-app_activity"></div>
+        </article>
+        <article class="chart-panel" data-chart="app_status">
+          <header class="chart-head"><span class="chart-title">Status</span><span class="chart-unit">up=1</span></header>
+          <div class="chart-body" id="chart-app_status"></div>
+        </article>
+        <article class="chart-panel" data-chart="app_cpu">
+          <header class="chart-head"><span class="chart-title">CPU per app</span><span class="chart-unit">cores</span></header>
+          <div class="chart-body" id="chart-app_cpu"></div>
+        </article>
+        <article class="chart-panel" data-chart="app_mem">
+          <header class="chart-head"><span class="chart-title">Memory per app</span><span class="chart-unit">MiB</span></header>
+          <div class="chart-body" id="chart-app_mem"></div>
+        </article>
+      </div>
+
       <div id="raspi-msg" class="muted"></div>
     </section>
 
-    <section class="panel mon-panel hidden" data-tab="sensors" id="tab-sensors">
-      <h2>Sensors Reading</h2>
-      <p class="muted" id="sensors-filter-note"></p>
-      <h3>Sintering stage</h3>
-      <div class="metrics" id="sensors-stages"></div>
-      <h3>Temperatures</h3>
-      <div class="table-wrap"><table id="sensors-temp"><thead></thead><tbody></tbody></table></div>
-      <h3>Pressure</h3>
-      <div class="table-wrap"><table id="sensors-pressure"><thead></thead><tbody></tbody></table></div>
-      <div id="sensors-msg" class="muted"></div>
+    <section class="panel mon-panel hidden" data-tab="activities" id="tab-activities">
+      <h2>Gateway Activities</h2>
+      <div id="activities-alarm-banner" class="note-box danger activities-alarm hidden" role="alert">
+        <div class="activities-alarm-head">
+          <strong id="activities-alarm-title">Alarm: invalid sensor messages</strong>
+          <button type="button" class="secondary" id="btn-dismiss-alarm">Dismiss</button>
+        </div>
+        <div id="activities-alarm-body" class="activities-alarm-body"></div>
+      </div>
+
+      <h3>General information</h3>
+      <div class="metrics" id="gw-metrics"></div>
+      <div class="act-subsection">
+        <h4 class="act-subhead">Message rate</h4>
+        <div class="chart-grid chart-grid-1">
+          <article class="chart-panel chart-panel-wide" data-chart="gw_msgs">
+            <header class="chart-head">
+              <span class="chart-title">Avg messages / sec</span>
+              <span class="chart-unit">msgs/s</span>
+              <span class="chart-zoom" data-zoom-for="chart-gw_msgs">
+                <button type="button" class="chart-zoom-btn" data-zoom="in" title="Zoom in">+</button>
+                <button type="button" class="chart-zoom-btn" data-zoom="out" title="Zoom out">−</button>
+                <button type="button" class="chart-zoom-btn" data-zoom="reset" title="Reset zoom">⟲</button>
+              </span>
+            </header>
+            <div class="chart-body" id="chart-gw_msgs"></div>
+          </article>
+        </div>
+      </div>
+      <div class="act-subsection">
+        <h4 class="act-subhead">Transmission delay</h4>
+        <p class="muted act-help">Gateway processing time from MQTT receive to Kafka produce.</p>
+        <div class="metrics" id="gw-delay-metrics"></div>
+        <div class="chart-grid chart-grid-1">
+          <article class="chart-panel chart-panel-wide" data-chart="gw_delay">
+            <header class="chart-head">
+              <span class="chart-title">Gateway delay</span>
+              <span class="chart-unit">ms</span>
+              <span class="chart-zoom" data-zoom-for="chart-gw_delay">
+                <button type="button" class="chart-zoom-btn" data-zoom="in" title="Zoom in">+</button>
+                <button type="button" class="chart-zoom-btn" data-zoom="out" title="Zoom out">−</button>
+                <button type="button" class="chart-zoom-btn" data-zoom="reset" title="Reset zoom">⟲</button>
+              </span>
+            </header>
+            <div class="chart-body" id="chart-gw_delay"></div>
+          </article>
+        </div>
+      </div>
+      <div class="act-subsection">
+        <h4 class="act-subhead">Invalid messages</h4>
+        <p class="muted act-help">Recent denied or invalid payloads (TLS, ACL, decrypt, schema). Scroll for more.</p>
+        <div class="table-wrap table-wrap-denied"><table id="gw-denied"><thead></thead><tbody></tbody></table></div>
+      </div>
+
+      <h3>Connected sensors</h3>
+      <div class="table-wrap"><table id="gw-connected"><thead></thead><tbody></tbody></table></div>
+      <div id="gw-sensors-empty" class="muted hidden">No sensors registered on this gateway.</div>
+
+      <div id="gw-sensor-detail" class="act-sensor-detail hidden">
+        <nav class="sensor-tabs hidden" id="gw-sensor-tabs" aria-label="Registered sensors"></nav>
+        <h3 id="gw-sensor-title">Sensor</h3>
+        <div class="metrics" id="gw-sensor-metrics"></div>
+        <div class="act-subsection">
+          <h4 class="act-subhead">Kafka topic</h4>
+          <div class="metrics" id="gw-sensor-kafka-meta"></div>
+          <div class="chart-grid chart-grid-1">
+            <article class="chart-panel chart-panel-wide" data-chart="sensor_kafka">
+              <header class="chart-head">
+                <span class="chart-title">Topic activity</span>
+                <span class="chart-unit">msgs/s</span>
+                <span class="chart-zoom" data-zoom-for="chart-sensor_kafka">
+                  <button type="button" class="chart-zoom-btn" data-zoom="in" title="Zoom in">+</button>
+                  <button type="button" class="chart-zoom-btn" data-zoom="out" title="Zoom out">−</button>
+                  <button type="button" class="chart-zoom-btn" data-zoom="reset" title="Reset zoom">⟲</button>
+                </span>
+              </header>
+              <div class="chart-body" id="chart-sensor_kafka"></div>
+            </article>
+          </div>
+          <div class="chart-grid chart-grid-1">
+            <article class="chart-panel chart-panel-wide" data-chart="sensor_kafka_storage">
+              <header class="chart-head">
+                <span class="chart-title">Topic storage</span>
+                <span class="chart-unit">used / cap</span>
+              </header>
+              <div class="chart-body kafka-storage-body" id="gw-sensor-kafka-storage"></div>
+            </article>
+          </div>
+        </div>
+        <div class="act-subsection">
+          <h4 class="act-subhead">Transmission delay</h4>
+          <p class="muted act-help">Gateway processing time from MQTT receive to Kafka produce.</p>
+          <div class="metrics" id="gw-sensor-delay-metrics"></div>
+          <div class="chart-grid chart-grid-1">
+            <article class="chart-panel chart-panel-wide" data-chart="sensor_delay">
+              <header class="chart-head">
+                <span class="chart-title">Sensor delay</span>
+                <span class="chart-unit">ms</span>
+                <span class="chart-zoom" data-zoom-for="chart-sensor_delay">
+                  <button type="button" class="chart-zoom-btn" data-zoom="in" title="Zoom in">+</button>
+                  <button type="button" class="chart-zoom-btn" data-zoom="out" title="Zoom out">−</button>
+                  <button type="button" class="chart-zoom-btn" data-zoom="reset" title="Reset zoom">⟲</button>
+                </span>
+              </header>
+              <div class="chart-body" id="chart-sensor_delay"></div>
+            </article>
+          </div>
+        </div>
+        <div class="act-subsection">
+          <h4 class="act-subhead">Invalid messages</h4>
+          <p class="muted act-help">Denied or invalid messages from this sensor. Scroll for more.</p>
+          <div class="table-wrap table-wrap-denied"><table id="gw-sensor-denied"><thead></thead><tbody></tbody></table></div>
+        </div>
+      </div>
+
+      <div id="gw-msg" class="muted"></div>
     </section>
   </main>
+  <script src="app-shell.js"></script>
   <script src="monitoring.js"></script>
 </body>
 </html>

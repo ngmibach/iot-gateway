@@ -39,6 +39,11 @@ class CommandResult:
     stdout: str
     stderr: str
 
+    @property
+    def ok(self) -> bool:
+        """True when the remote command exited 0 (matches provisioner.ssh)."""
+        return self.exit_code == 0
+
     def check(self) -> CommandResult:
         if self.exit_code != 0:
             raise RuntimeError(
@@ -121,9 +126,10 @@ class SSHClient:
                     and remote_key.get_base64() != self.target.host_key_base64
                 ):
                     client.close()
+                    # Never include key material in the message (UI/logs).
                     raise RuntimeError(
                         f"SSH host key mismatch for {self.target.host}: "
-                        f"got {remote_key.get_base64()}"
+                        "remote host key does not match the pinned key"
                     )
                 self._client = client
                 self._sftp = client.open_sftp()
@@ -171,9 +177,19 @@ class SSHClient:
             raise RuntimeError("SSH client not connected")
         return self._client
 
-    def run(self, command: str, *, timeout: float | None = None) -> CommandResult:
+    def run(
+        self,
+        command: str,
+        *,
+        timeout: float | None = None,
+        stdin: Optional[str] = None,
+    ) -> CommandResult:
         to = self.command_timeout if timeout is None else timeout
-        _stdin, stdout, stderr = self.client.exec_command(command, timeout=to)
+        chan_in, stdout, stderr = self.client.exec_command(command, timeout=to)
+        # Secrets (e.g. sudo password) must go on stdin — never on remote argv.
+        if stdin is not None:
+            chan_in.write(stdin if stdin.endswith("\n") else stdin + "\n")
+            chan_in.channel.shutdown_write()
         exit_code = stdout.channel.recv_exit_status()
         return CommandResult(
             argv=command,

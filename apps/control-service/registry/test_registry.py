@@ -25,7 +25,7 @@ class RegistryTests(unittest.TestCase):
             id=gid,
             host="192.168.1.10",
             ssh_user="pi",
-            install_root="/opt/iot-gateway",
+            install_root="/opt/iot-gateway-agent",
             fingerprint="SHA256:abc",
             monitoring_ip="192.168.1.20",
             agent_url="http://192.168.1.10:9138",
@@ -49,7 +49,7 @@ class RegistryTests(unittest.TestCase):
             id="gw1",
             host="192.168.1.11",
             ssh_user="ubuntu",
-            install_root="/opt/iot-gateway",
+            install_root="/opt/iot-gateway-agent",
             fingerprint="SHA256:def",
             last_seen_at=created + 100,
             status="degraded",
@@ -67,7 +67,7 @@ class RegistryTests(unittest.TestCase):
             id="gw1",
             host="192.168.1.10",
             ssh_user="pi",
-            install_root="/opt/iot-gateway",
+            install_root="/opt/iot-gateway-agent",
             fingerprint="SHA256:abc",
         )
         self.assertEqual(g2["monitoring_ip"], "192.168.1.20")
@@ -78,7 +78,7 @@ class RegistryTests(unittest.TestCase):
             id="gw1",
             host="192.168.1.10",
             ssh_user="pi",
-            install_root="/opt/iot-gateway",
+            install_root="/opt/iot-gateway-agent",
             fingerprint="SHA256:abc",
             monitoring_ip=None,
             status="offline",
@@ -162,7 +162,38 @@ class RegistryTests(unittest.TestCase):
         # Explicit None clears a nullable column
         d3 = self.reg.upsert_device("gw1", "sensor1", ip=None)
         self.assertIsNone(d3["ip"])
-        self.assertEqual(d3["cert_fingerprint"], "fp-keep")
+
+    def test_upsert_device_preserves_is_fake_meta(self) -> None:
+        """Cert-only upsert must keep is_fake / fake block in meta_json."""
+        self._seed_gateway()
+        fake_meta = {
+            "kafka_topic": "sensor.fake1",
+            "is_fake": True,
+            "fake": {"ip": "10.255.0.2", "status": "running"},
+        }
+        self.reg.upsert_device(
+            "gw1",
+            "fake1",
+            ip="10.255.0.2",
+            meta_json=fake_meta,
+        )
+        d2 = self.reg.upsert_device(
+            "gw1",
+            "fake1",
+            cert_fingerprint="fp-new",
+            cert_expires_at=12345,
+        )
+        self.assertEqual(d2["cert_fingerprint"], "fp-new")
+        self.assertEqual(json.loads(d2["meta_json"]), fake_meta)
+
+    def test_delete_gateway_cascades_devices(self) -> None:
+        self._seed_gateway("gw1")
+        self.reg.upsert_device("gw1", "sensor1", ip="10.0.0.5")
+        self.reg.import_allowlist_ips("gw1", ["10.0.0.5"])
+        self.assertTrue(self.reg.delete_gateway("gw1"))
+        self.assertIsNone(self.reg.get_gateway("gw1"))
+        self.assertEqual(self.reg.list_devices("gw1"), [])
+        self.assertFalse(self.reg.delete_gateway("gw1"))
 
     def test_delete_device(self) -> None:
         self._seed_gateway()

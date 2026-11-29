@@ -1,15 +1,15 @@
 # IoT Gateway Monitor
 
-Cross-platform desktop app: **download → double-click → Setup Wizard → provision gateway agent → Monitoring + Actions**.
+Cross-platform desktop app to install a local monitoring stack, provision gateway agents over SSH, register sensors, and watch metrics and message activity.
 
-No Docker on the operator PC. No Docker on the gateway. No Lab / fake-sensor panel in this build.
+No Docker on the operator PC. No WSL required on Windows. No Docker on the gateway.
 
 | Piece | Role |
 |-------|------|
-| **Desktop app** (Windows `.exe` / Linux AppImage) | Wizard, Actions, Monitoring, Admin |
-| **Local Loki + Prometheus** | App-managed native processes (downloaded once in-UI) |
-| **Gateway agent** | One systemd service: Mosquitto (native) + decrypt → log + metrics + Loki shipper + mDNS |
-| **Communication** | SSH for control/provision; MQTT + HTTP for data |
+| **Desktop app** (Windows `.exe` / Linux AppImage) | Wizard, Gateways, Monitoring, Control Plane, Security, Settings |
+| **Local Loki + Prometheus + Grafana** | App-managed native processes (downloaded once in-UI) |
+| **Gateway agent** | Systemd service: MQTTS ingress, decrypt, Kafka per sensor, metrics, Loki shipper |
+| **Communication** | SSH for control/provision; MQTTS + HTTP for data |
 
 ---
 
@@ -19,21 +19,18 @@ No Docker on the operator PC. No Docker on the gateway. No Lab / fake-sensor pan
 
 | Platform | File | How to run |
 |----------|------|------------|
-| **Windows** | `IoTGatewayMonitor.exe` | Download → double-click. If SmartScreen says unrecognized: **More info → Run anyway** (sign via Admin → Code Signing for full trust). |
+| **Windows** | `IoTGatewayMonitor.exe` | Download → double-click (WSL not required). CI Authenticode-signs when signing secrets are set; otherwise SmartScreen/Chrome may block unsigned PyInstaller builds (**More info → Run anyway**). |
 | **Ubuntu / Linux** | `IoTGatewayMonitor-x86_64.AppImage` | `chmod +x` once → double-click |
 
-### First-run Wizard (all in the UI)
+### First run
 
-1. Choose **Monitoring only** (default) or **Full setup**.
-2. **Install monitoring** — downloads Loki + Prometheus once and starts them (progress in the Wizard; no Docker). Then **Open Monitoring** to view the UI.
-3. (Full setup) **NIC** — pick MONITORING_IP (LAN address the gateway will push logs to).
-4. (Full setup) **SSH** — pin host key, install ed25519 key (one-time password).
-5. (Full setup) **Firewall** (Windows) — optional guided checklist for Loki `:3100`.
-6. (Full setup) **Launch** — start control service, enter the **gateway sudo password**, then **Install gateway** (apt packages + agent over SSH via `sudo -S`; password is not saved on the PC; no Docker on the device).
-
-Gateway and fake-sensor steps can wait; Monitoring only is enough for the PC-side stack.
+1. **Install monitoring** — downloads Loki + Prometheus + Grafana once, then **Open app**.
+2. **Gateways → Registration** — Find gateway (SSH), enter credentials, **Install gateway**.
+3. Use **Monitoring** for Metric / Activities / Control Plane; open **Grafana** from the left nav when you need dashboards.
 
 App data: Linux `~/.local/share/iot-gateway-monitor/`, Windows `%APPDATA%\IoTGatewayMonitor\`.
+
+Full click-paths for every tab: [`docs/UI.md`](docs/UI.md).
 
 ---
 
@@ -45,29 +42,31 @@ App data: Linux `~/.local/share/iot-gateway-monitor/`, Windows `%APPDATA%\IoTGat
 | **`linux`** | Push → rebuild AppImage → `desktop-latest` |
 | **`windows`** | Push → rebuild `.exe` → `desktop-latest` |
 
----
-
-## Architecture (Docker-free)
-
-```
-Operator PC                         Gateway device
-─────────────                       ──────────────
-IoTGatewayMonitor                   iot-gateway-agent (systemd)
-  Wizard / Actions / Monitoring       ├─ mosquitto (native apt, supervised)
-  Loki :3100 (native process)         ├─ decrypt → sensor_data.log
-  Prometheus :9090 (native)           ├─ Loki shipper → MONITORING_IP:3100
-                                      ├─ GET :9139/metrics /v1/health
-                                      └─ mDNS
-```
-
-Legacy `gateway/docker-compose.yaml` remains for power users only (`IOTGW_GATEWAY_BACKEND=compose`). The default Wizard path never asks for Docker.
+Shared docs/UI changes ship on `windows` then `linux` (`docs(windows):` / `docs(linux):` or feat/fix pairs), then return to `windows`.
 
 ---
 
-## Advanced / legacy Compose lab
+## Documentation
 
-```shell
-cd gateway && docker compose up -d   # optional; not required for the packaged app
-```
+| Doc | Contents |
+|-----|----------|
+| [`docs/architecture.md`](docs/architecture.md) | Mermaid overview: system, monitoring app, gateway, IDS, data path, encryption, operations |
+| [`docs/details.md`](docs/details.md) | Ports, paths, APIs, IDS, Kafka capacity, envelope v1 crypto, fake sensors |
+| [`docs/ids.md`](docs/ids.md) | Gateway IDS architecture, operation, limits, and troubleshooting |
+| [`docs/UI.md`](docs/UI.md) | How to use Wizard and every Monitoring / Gateways / Security / Settings feature |
+| [`docs/AI-PLATFORM-KNOWLEDGE.md`](docs/AI-PLATFORM-KNOWLEDGE.md) | AI/thesis knowledge base: IoT-SecureGate context, architecture, function map, UI, implemented vs planned |
+| [`docs/samples/`](docs/samples/) | Sample payloads (for example Simulate manufacturing JSON) |
 
-Fake sensors are not part of the packaged UI; publish with any MQTT client to the agent on port 1883.
+---
+
+## Repository layout
+
+| Path | Purpose |
+|------|---------|
+| `apps/desktop/` | Packaged UI, wizard shell, Windows/Linux packaging |
+| `apps/control-service/` | FastAPI control plane, provisioner, telemetry, actions |
+| `gateway/agent/` | Monolithic gateway agent (systemd unit + Python package) |
+| `gateway/ids/` | Gateway-only IDS runtime, model assets, config, and systemd unit |
+| `docs/` | Architecture, details, UI guide, samples |
+| `deploy/templates/prometheus.yml` | Scrape template for the agent `/metrics` job |
+)

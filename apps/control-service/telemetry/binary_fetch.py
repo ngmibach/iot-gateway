@@ -1,10 +1,11 @@
-"""Download and verify pinned Loki/Prometheus binaries into app data.
+"""Download and verify pinned Loki/Prometheus binaries, Grafana OSS trees, and plugins.
 
 The desktop app performs the download — the user never opens a browser for it.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -21,6 +22,13 @@ from urllib.request import Request, urlopen
 ProgressCb = Callable[[str, float], None]  # (message, fraction 0..1)
 
 _VERSIONS_PATH = Path(__file__).resolve().parent / "native_versions.json"
+
+_GRAFANA_SERVER_NAMES = (
+    "grafana.exe",
+    "grafana-server.exe",
+    "grafana",
+    "grafana-server",
+)
 
 
 class BinaryFetchError(RuntimeError):
@@ -81,6 +89,43 @@ def _download(url: str, dest: Path, *, progress: ProgressCb | None = None) -> No
         raise BinaryFetchError(f"download failed: {url}: {e}") from e
 
 
+def _assert_member_within(dest_dir: Path, member_name: str) -> None:
+    """Reject absolute paths and ``..`` traversal in archive members."""
+    name = member_name.replace("\\", "/")
+    if (
+        not name
+        or name.startswith("/")
+        or name.startswith("//")
+        or ".." in Path(name).parts
+        or (len(name) >= 2 and name[1] == ":")
+    ):
+        raise BinaryFetchError(f"unsafe archive member path: {member_name!r}")
+    dest_root = dest_dir.resolve()
+    target = (dest_dir / name).resolve()
+    if target != dest_root and dest_root not in target.parents:
+        raise BinaryFetchError(f"archive member escapes destination: {member_name!r}")
+
+
+def _extract_archive(archive: Path, dest_dir: Path, *, kind: str) -> None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if kind == "tar.gz":
+        with tarfile.open(archive, "r:gz") as tf:
+            for member in tf.getmembers():
+                _assert_member_within(dest_dir, member.name)
+            # filter="data" blocks links / absolute paths on Python 3.12+.
+            if hasattr(tarfile, "data_filter"):
+                tf.extractall(dest_dir, filter="data")  # noqa: S202 — pinned + filtered
+            else:
+                tf.extractall(dest_dir)  # noqa: S202 — members pre-checked above
+    elif kind == "zip":
+        with zipfile.ZipFile(archive, "r") as zf:
+            for info in zf.infolist():
+                _assert_member_within(dest_dir, info.filename)
+            zf.extractall(dest_dir)
+    else:
+        raise BinaryFetchError(f"unknown archive type: {kind}")
+
+
 def _extract_binary(
     archive: Path,
     *,
@@ -91,14 +136,7 @@ def _extract_binary(
     dest_bin.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="iotgw-bin-") as tmp:
         tmp_path = Path(tmp)
-        if kind == "tar.gz":
-            with tarfile.open(archive, "r:gz") as tf:
-                tf.extractall(tmp_path)  # noqa: S202 — trusted pinned release
-        elif kind == "zip":
-            with zipfile.ZipFile(archive, "r") as zf:
-                zf.extractall(tmp_path)
-        else:
-            raise BinaryFetchError(f"unknown archive type: {kind}")
+        _extract_archive(archive, tmp_path, kind=kind)
 
         matches = [p for p in tmp_path.rglob(binary_name) if p.is_file()]
         if not matches:
@@ -114,6 +152,135 @@ def _extract_binary(
             dest_bin.chmod(dest_bin.stat().st_mode | 0o111)
         except OSError:
             pass
+
+
+def _rmtree_if_exists(path: Path) -> None:
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _ensure_free_space(probe: Path, min_free_bytes: int) -> None:
+    """Best-effort volume free-space check; raise if usable and below threshold."""
+    try:
+        usage = shutil.disk_usage(probe)
+    except OSError:
+        return
+    if usage.free < min_free_bytes:
+        need_gib = min_free_bytes / (1024**3)
+        have_gib = usage.free / (1024**3)
+        raise BinaryFetchError(
+            f"insufficient disk space for Grafana tree at {probe}: "
+            f"{have_gib:.2f} GiB free, need at least {need_gib:.2f} GiB"
+        )
+
+
+def _find_tree_root(extract_dir: Path, root_dir_glob: str) -> Path:
+    matches = sorted(
+        p
+        for p in extract_dir.iterdir()
+        if p.is_dir() and fnmatch.fnmatch(p.name, root_dir_glob)
+    )
+    if len(matches) != 1:
+        raise BinaryFetchError(
+            f"expected exactly one directory matching {root_dir_glob!r} "
+            f"in archive, found {len(matches)}"
+        )
+    return matches[0]
+
+
+def grafana_tree_layout_ok(tree: Path) -> bool:
+    """True when ``tree`` has public/, conf/, and a grafana[-server][.exe] binary."""
+    tree = Path(tree)
+    try:
+        if not (tree / "public").is_dir():
+            return False
+        if not (tree / "conf").is_dir():
+            return False
+        bin_dir = tree / "bin"
+        if not bin_dir.is_dir():
+            return False
+        return any((bin_dir / name).is_file() for name in _GRAFANA_SERVER_NAMES)
+    except OSError:
+        # Windows can leave extracted trees execute-only (WinError 5); treat as absent.
+        return False
+
+
+def ensure_windows_tree_access(path: Path) -> None:
+    """Grant the current user modify rights on ``path`` (Windows ACL repair).
+
+    Grafana tar extracts can land as execute-only under ``%APPDATA%``, so later
+    ``public/`` probes raise ``WinError 5 Access is denied``. No-op on non-Windows
+    or when ``icacls`` is unavailable.
+    """
+    import subprocess
+
+    if os.name != "nt":
+        return
+    path = Path(path)
+    if not path.exists():
+        return
+    user = (os.environ.get("USERNAME") or "").strip()
+    if not user:
+        try:
+            user = os.getlogin()
+        except OSError:
+            return
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            [
+                "icacls",
+                str(path),
+                "/grant",
+                f"{user}:(OI)(CI)M",
+                "/T",
+                "/C",
+                "/Q",
+            ],
+            check=False,
+            capture_output=True,
+            timeout=120,
+            creationflags=flags,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _grafana_layout_ok(tree: Path) -> bool:
+    return grafana_tree_layout_ok(tree)
+
+
+def _atomic_replace_dir(staging: Path, dest: Path, old: Path) -> None:
+    """Replace ``dest`` with ``staging``; roll back on rename failure."""
+    _rmtree_if_exists(old)
+    if dest.exists():
+        try:
+            dest.rename(old)
+        except OSError as exc:
+            # WinError 32: Grafana/plugin still locking the tree.
+            raise BinaryFetchError(
+                f"cannot replace {dest.name}: {exc}. "
+                "Stop Grafana and any gpx_* plugin helpers "
+                "(including gpx_grafana* and gpx_kafka-datasource*) "
+                "in Task Manager, then retry Install monitoring."
+            ) from exc
+        try:
+            staging.rename(dest)
+        except OSError:
+            if old.exists() and not dest.exists():
+                try:
+                    old.rename(dest)
+                except OSError:
+                    pass
+            _rmtree_if_exists(staging)
+            raise
+        shutil.rmtree(old, ignore_errors=True)
+    else:
+        try:
+            staging.rename(dest)
+        except OSError:
+            _rmtree_if_exists(staging)
+            raise
 
 
 def ensure_component(
@@ -175,6 +342,209 @@ def ensure_component(
         marker.write_text(f"{meta['version']}\n{digest}\n", encoding="utf-8")
     if progress:
         progress(f"{name} ready", 1.0)
+    return dest
+
+
+def ensure_grafana_tree(
+    dest_dir: Path,
+    *,
+    versions: dict[str, Any] | None = None,
+    platform: str | None = None,
+    progress: ProgressCb | None = None,
+    force: bool = False,
+    min_free_bytes: int | None = int(2.5 * 1024**3),  # 2.5 GiB; None skips check
+) -> Path:
+    """Ensure a Grafana OSS directory tree is present under ``dest_dir``.
+
+    Caller must ensure no process holds files under ``dest_dir`` when
+    ``force=True`` or when the version marker mismatches.
+    """
+    dest_dir = Path(dest_dir)
+    versions = versions or load_versions()
+    plat = platform or platform_key()
+    if "grafana" not in versions:
+        raise BinaryFetchError("versions pin missing grafana section")
+    meta = versions["grafana"]
+    if plat not in meta["assets"]:
+        raise BinaryFetchError(f"no grafana asset for platform {plat}")
+    asset = meta["assets"][plat]
+    root_dir_glob = asset.get("root_dir_glob")
+    if not root_dir_glob:
+        raise BinaryFetchError("grafana asset missing root_dir_glob")
+    version = str(meta["version"])
+    marker = dest_dir / f".grafana-{version}-{plat}.ok"
+
+    if dest_dir.is_dir() and marker.is_file() and not force:
+        if _grafana_layout_ok(dest_dir):
+            if progress:
+                progress("grafana already present", 1.0)
+            return dest_dir
+
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    if min_free_bytes is not None:
+        probe = dest_dir if dest_dir.exists() else dest_dir.parent
+        _ensure_free_space(probe, min_free_bytes)
+
+    staging = dest_dir.with_name(dest_dir.name + ".new")
+    old = dest_dir.with_name(dest_dir.name + ".old")
+    _rmtree_if_exists(staging)
+    _rmtree_if_exists(old)
+
+    digest = ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="iotgw-grafana-") as tmp:
+            tmp_path = Path(tmp)
+            archive_name = asset["url"].rsplit("/", 1)[-1]
+            archive_path = tmp_path / archive_name
+            if progress:
+                progress(f"Fetching grafana {version}", 0.05)
+            _download(asset["url"], archive_path, progress=progress)
+            digest = _sha256_file(archive_path)
+            if digest.lower() != str(asset["sha256"]).lower():
+                raise BinaryFetchError(
+                    f"SHA256 mismatch for grafana: got {digest}, "
+                    f"expected {asset['sha256']}"
+                )
+            if progress:
+                progress("Extracting grafana", 0.9)
+            extract_dir = tmp_path / "extract"
+            _extract_archive(archive_path, extract_dir, kind=asset["archive"])
+            root = _find_tree_root(extract_dir, root_dir_glob)
+            if not _grafana_layout_ok(root):
+                raise BinaryFetchError(
+                    "grafana archive layout invalid: need public/, conf/, and "
+                    "bin/grafana[-server][.exe]"
+                )
+            shutil.move(str(root), staging)
+        _atomic_replace_dir(staging, dest_dir, old)
+        ensure_windows_tree_access(dest_dir)
+        marker.write_text(f"{version}\n{digest}\n", encoding="utf-8")
+    except Exception:
+        _rmtree_if_exists(staging)
+        # Never leave a version marker on a tree that fails layout checks.
+        if marker.is_file() and not _grafana_layout_ok(dest_dir):
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+        raise
+
+    if progress:
+        progress("grafana ready", 1.0)
+    return dest_dir
+
+
+def _find_plugin_root(extract_dir: Path, plugin_id: str) -> Path:
+    """Pinned catalog zips extract as ``<plugin_id>/plugin.json`` at archive root."""
+    direct = extract_dir / plugin_id
+    if (direct / "plugin.json").is_file():
+        return direct
+    raise BinaryFetchError(
+        f"expected {plugin_id}/plugin.json at archive root"
+    )
+
+
+def _plugin_json_id(plugin_dir: Path) -> str:
+    raw = (plugin_dir / "plugin.json").read_text(encoding="utf-8")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise BinaryFetchError("plugin.json is not valid JSON") from exc
+    if not isinstance(data, dict):
+        raise BinaryFetchError("plugin.json root must be an object")
+    return str(data.get("id") or "").strip()
+
+
+def _clear_stale_plugin_markers(plugins_dir: Path, plugin_id: str, keep: Path) -> None:
+    for path in plugins_dir.glob(f".{plugin_id}-*.ok"):
+        if path == keep:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def ensure_grafana_kafka_plugin(
+    plugins_dir: Path,
+    *,
+    versions: dict[str, Any] | None = None,
+    progress: ProgressCb | None = None,
+    force: bool = False,
+) -> Path:
+    """Download and install the pinned Grafana Kafka datasource plugin.
+
+    Extracts into ``plugins_dir / <plugin_id>/``. Writes a version marker only
+    after a successful replace.
+    """
+    plugins_dir = Path(plugins_dir)
+    versions = versions or load_versions()
+    if "grafana_kafka_plugin" not in versions:
+        raise BinaryFetchError("versions pin missing grafana_kafka_plugin section")
+    meta = versions["grafana_kafka_plugin"]
+    plugin_id = str(meta.get("plugin_id") or "").strip()
+    if not plugin_id:
+        raise BinaryFetchError("grafana_kafka_plugin missing plugin_id")
+    assets = meta.get("assets") or {}
+    asset = assets.get("any")
+    if not isinstance(asset, dict):
+        raise BinaryFetchError("grafana_kafka_plugin missing assets.any")
+    version = str(meta["version"])
+    dest = plugins_dir / plugin_id
+    marker = plugins_dir / f".{plugin_id}-{version}.ok"
+
+    if dest.is_dir() and marker.is_file() and not force:
+        if (dest / "plugin.json").is_file():
+            if progress:
+                progress("grafana kafka plugin already present", 1.0)
+            return dest
+
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    staging = plugins_dir / f"{plugin_id}.new"
+    old = plugins_dir / f"{plugin_id}.old"
+    _rmtree_if_exists(staging)
+    _rmtree_if_exists(old)
+
+    digest = ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="iotgw-gf-kafka-") as tmp:
+            tmp_path = Path(tmp)
+            archive_name = str(asset["url"]).rsplit("/", 1)[-1]
+            archive_path = tmp_path / archive_name
+            if progress:
+                progress(f"Fetching grafana kafka plugin {version}", 0.05)
+            _download(str(asset["url"]), archive_path, progress=progress)
+            digest = _sha256_file(archive_path)
+            if digest.lower() != str(asset["sha256"]).lower():
+                raise BinaryFetchError(
+                    f"SHA256 mismatch for grafana_kafka_plugin: got {digest}, "
+                    f"expected {asset['sha256']}"
+                )
+            if progress:
+                progress("Extracting grafana kafka plugin", 0.9)
+            extract_dir = tmp_path / "extract"
+            _extract_archive(archive_path, extract_dir, kind=str(asset["archive"]))
+            root = _find_plugin_root(extract_dir, plugin_id)
+            found_id = _plugin_json_id(root)
+            if found_id != plugin_id:
+                raise BinaryFetchError(
+                    f"plugin.json id {found_id!r} does not match pin {plugin_id!r}"
+                )
+            shutil.move(str(root), staging)
+        _atomic_replace_dir(staging, dest, old)
+        marker.write_text(f"{version}\n{digest}\n", encoding="utf-8")
+        _clear_stale_plugin_markers(plugins_dir, plugin_id, marker)
+    except Exception:
+        _rmtree_if_exists(staging)
+        if marker.is_file() and not (dest / "plugin.json").is_file():
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+        raise
+
+    if progress:
+        progress("grafana kafka plugin ready", 1.0)
     return dest
 
 

@@ -1,22 +1,12 @@
-"""Docker engine + WSL / localhostForwarding detection for Setup Wizard."""
+"""Runtime detection for the Setup Wizard (no Docker; WSL not required)."""
 
 from __future__ import annotations
 
 import os
 import platform
-import shutil
 import subprocess
 from dataclasses import asdict, dataclass
-from typing import Any
-
-
-@dataclass(frozen=True)
-class DockerStatus:
-    present: bool
-    healthy: bool
-    version: str = ""
-    error: str = ""
-    hint: str = ""
+from typing import Any, Literal
 
 
 @dataclass(frozen=True)
@@ -25,10 +15,19 @@ class WslStatus:
     in_wsl: bool
     distro: str = ""
     wsl_ip: str = ""
-    localhost_forwarding_note: str = ""
+    note: str = ""
 
 
 def in_wsl() -> bool:
+    """True only when this process is the Linux side of WSL.
+
+    Native Windows Python / the packaged ``.exe`` must return False even when
+    the process cwd is a ``\\\\wsl.localhost\\…`` UNC path. On that cwd,
+    ``open("/proc/version")`` resolves into the distro and would falsely
+    report WSL.
+    """
+    if os.name == "nt" or platform.system().lower() == "windows":
+        return False
     if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
         return True
     try:
@@ -39,57 +38,13 @@ def in_wsl() -> bool:
     return "microsoft" in text or "wsl" in text
 
 
-def detect_docker() -> DockerStatus:
-    """Run ``docker info`` — healthy only when daemon responds."""
-    exe = shutil.which("docker")
-    if not exe:
-        os_name = platform.system().lower()
-        if os_name == "windows" or in_wsl():
-            hint = (
-                "Install Docker inside WSL2 Ubuntu (recommended) or Docker Desktop. "
-                "You will not run compose by hand; the app manages containers."
-            )
-        else:
-            hint = (
-                "Install Docker Engine (e.g. apt install docker.io) and ensure your "
-                "user can run docker without sudo. The app manages compose for you."
-            )
-        return DockerStatus(present=False, healthy=False, hint=hint)
-
-    try:
-        ver = subprocess.run(
-            [exe, "version", "--format", "{{.Server.Version}}"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        info = subprocess.run(
-            [exe, "info"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return DockerStatus(
-            present=True,
-            healthy=False,
-            error=str(e),
-            hint="Docker CLI found but daemon did not respond.",
-        )
-
-    version = (ver.stdout or "").strip() if ver.returncode == 0 else ""
-    if info.returncode != 0:
-        err = (info.stderr or info.stdout or "docker info failed").strip()
-        return DockerStatus(
-            present=True,
-            healthy=False,
-            version=version,
-            error=err.splitlines()[-1] if err else "docker info failed",
-            hint="Start the Docker daemon / Docker Desktop, then retry.",
-        )
-    return DockerStatus(present=True, healthy=True, version=version or "unknown")
+def operator_runtime() -> Literal["windows", "wsl", "linux"]:
+    """Which operator-PC path the wizard should use."""
+    if os.name == "nt" or platform.system().lower() == "windows":
+        return "windows"
+    if in_wsl():
+        return "wsl"
+    return "linux"
 
 
 def _wsl_eth0_ip() -> str:
@@ -105,7 +60,6 @@ def _wsl_eth0_ip() -> str:
         return ""
     if proc.returncode != 0 or not proc.stdout.strip():
         return ""
-    # ``2: eth0    inet 172.28.x.x/20 ...``
     parts = proc.stdout.split()
     for i, tok in enumerate(parts):
         if tok == "inet" and i + 1 < len(parts):
@@ -119,23 +73,30 @@ def detect_wsl() -> WslStatus:
     distro = os.environ.get("WSL_DISTRO_NAME", "")
     wsl_ip = _wsl_eth0_ip() if inside else ""
     note = ""
-    if inside or on_windows:
-        note = "Ensure WSL localhostForwarding is enabled if services run inside WSL2."
+    if inside:
+        note = (
+            "Running inside WSL. Prefer the native Windows .exe — "
+            "WSL is not required for the packaged app."
+        )
+    elif on_windows:
+        note = "WSL is not required. Loki and Prometheus run as native Windows processes."
     return WslStatus(
         on_windows=on_windows or inside,
         in_wsl=inside,
         distro=distro,
         wsl_ip=wsl_ip,
-        localhost_forwarding_note=note,
+        note=note,
     )
 
 
 def environment_snapshot() -> dict[str, Any]:
-    docker = detect_docker()
     wsl = detect_wsl()
+    runtime = operator_runtime()
     return {
         "platform": platform.platform(),
         "system": platform.system(),
-        "docker": asdict(docker),
+        "runtime": runtime,
+        "docker_required": False,
+        "wsl_required": False,
         "wsl": asdict(wsl),
     }

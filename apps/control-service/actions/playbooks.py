@@ -2,20 +2,34 @@
 
 from __future__ import annotations
 
+import secrets
+import time
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Optional
 
 from . import files as fileops
 from .csr import (
     ClientKeyMaterial,
     SignedClientCert,
-    assemble_cert_bundle,
     generate_client_key_and_csr,
     sign_csr_on_gateway,
 )
-from .haproxy import reload_haproxy, restart_mosquitto
+from .device_crypto import (
+    DEFAULT_SCHEMA,
+    assemble_cert_bundle,
+    provision_device_crypto,
+)
+from .kafka_capacity import (
+    DEFAULT_TOPIC_RETENTION_BYTES,
+    CapacityPlan,
+    plan_capacity,
+    probe_total_storage_bytes,
+)
+from .kafka_topics import CapacityExceededError, TopicCatalog
+from .mosquitto_ctl import reload_mosquitto
 from .mosquitto_hash import hash_password_line, zeroize_str
-from .paths import DEFAULT_INSTALL_ROOT, GatewayPaths
+from .paths import DEFAULT_AGENT_DATA, DEFAULT_INSTALL_ROOT, GatewayPaths
 from .shellutil import shell_quote
 from .validate import (
     split_csv,
@@ -25,7 +39,7 @@ from .validate import (
 )
 
 if TYPE_CHECKING:
-    from .ssh import SSHClient
+    from .ssh import CommandResult, SSHClient
 
 
 @dataclass
@@ -46,21 +60,367 @@ class RegisterResult(PlaybookResult):
     cert_expires_at: Optional[str] = None
 
 
-def _paths(install_root: str) -> GatewayPaths:
-    return GatewayPaths(install_root=install_root)
-
-
-def _chmod_mosquitto_secrets(ssh: "SSHClient", paths: GatewayPaths) -> None:
-    # Host bind-mount perms; best-effort container ownership like the old workflow.
-    ssh.run(
-        f"chmod 0600 {shell_quote(paths.passwords)} {shell_quote(paths.acl)} || true"
+def _paths(
+    install_root: str,
+    data_dir: str | None = None,
+) -> GatewayPaths:
+    return GatewayPaths(
+        install_root=install_root,
+        data_dir=data_dir if data_dir is not None else DEFAULT_AGENT_DATA,
     )
-    ssh.run(
-        "docker compose"
-        f" -f {shell_quote(paths.compose_file)}"
-        " exec -T mosquitto sh -c "
-        "'chown mosquitto:mosquitto /mosquitto/config/passwords /mosquitto/config/acl"
-        " && chmod 0600 /mosquitto/config/passwords /mosquitto/config/acl' || true"
+
+
+def _read_kafka_catalog(ssh: "SSHClient", paths: GatewayPaths) -> TopicCatalog:
+    try:
+        return TopicCatalog.from_json(ssh.read_text(paths.kafka_topics_catalog))
+    except FileNotFoundError:
+        return TopicCatalog()
+
+
+def _write_kafka_catalog(
+    ssh: "SSHClient",
+    paths: GatewayPaths,
+    catalog: TopicCatalog,
+    *,
+    sudo_password: str | None = None,
+) -> None:
+    """Write topics.json; chown kafka/ when root-owned so SFTP temp files work.
+
+    Install leaves ``kafka/`` root-owned; atomic SFTP write creates
+    ``topics.json.tmp.*`` beside the catalog and fails with
+    ``[Errno 13] Permission denied`` unless the directory is writable.
+    """
+    err = _ensure_data_subdir_writable(
+        ssh, paths.kafka_dir, sudo_password=sudo_password
+    )
+    body = catalog.to_json()
+    if err is None:
+        try:
+            ssh.write_text(paths.kafka_topics_catalog, body, mode=0o644)
+            return
+        except (OSError, IOError, PermissionError):
+            pass
+    # Fallback: stage under /tmp and sudo mv (same pattern as Mosquitto secrets).
+    token = secrets.token_hex(8)
+    remote_tmp = f"/tmp/iotgw-kafka-topics-{token}.json"
+    ssh.write_text(remote_tmp, body, mode=0o644)
+    owner = _login_owner(ssh)
+    result = _sudo(
+        ssh,
+        f"mkdir -p {shell_quote(paths.kafka_dir)} && "
+        f"mv {shell_quote(remote_tmp)} {shell_quote(paths.kafka_topics_catalog)} && "
+        f"chmod 644 {shell_quote(paths.kafka_topics_catalog)} && "
+        f"chown {shell_quote(owner)} {shell_quote(paths.kafka_dir)} "
+        f"{shell_quote(paths.kafka_topics_catalog)}",
+        sudo_password=sudo_password,
+        timeout=30.0,
+    )
+    if result.exit_code != 0:
+        ssh.run(f"rm -f {shell_quote(remote_tmp)}")
+        detail = (result.stderr or result.stdout or err or "").strip()[:300]
+        raise PermissionError(
+            f"cannot write {paths.kafka_topics_catalog}: "
+            f"{detail or 'permission denied'}"
+        )
+
+
+def gateway_kafka_capacity(
+    ssh: "SSHClient",
+    *,
+    install_root: str = DEFAULT_INSTALL_ROOT,
+    data_dir: str | None = None,
+    total_storage_bytes: int | None = None,
+) -> CapacityPlan:
+    """Probe gateway disk + topic catalog and return the sensor capacity plan."""
+    paths = _paths(install_root, data_dir)
+    catalog = _read_kafka_catalog(ssh, paths)
+    total = (
+        int(total_storage_bytes)
+        if total_storage_bytes is not None
+        else probe_total_storage_bytes(ssh, paths.data_dir)
+    )
+    return plan_capacity(
+        total_storage_bytes=total,
+        registered_sensors=catalog.count,
+        topic_retention_bytes=catalog.retention_bytes_default,
+        safety_ratio=catalog.safety_ratio,
+    )
+
+
+def _ensure_kafka_topic_slot(
+    ssh: "SSHClient",
+    paths: GatewayPaths,
+    *,
+    user_id: str,
+    topic_retention_bytes: int | None,
+    total_storage_bytes: int | None,
+    sudo_password: str | None = None,
+) -> tuple[TopicCatalog, dict[str, Any]]:
+    """Reserve a Kafka topic for ``user_id`` or raise CapacityExceededError."""
+    catalog = _read_kafka_catalog(ssh, paths)
+    existing = catalog.get_by_device(user_id)
+    retention = int(
+        topic_retention_bytes
+        if topic_retention_bytes is not None
+        else catalog.retention_bytes_default or DEFAULT_TOPIC_RETENTION_BYTES
+    )
+    total = (
+        int(total_storage_bytes)
+        if total_storage_bytes is not None
+        else probe_total_storage_bytes(ssh, paths.data_dir)
+    )
+    # Re-register of an existing sensor does not consume an extra slot.
+    counted = catalog.count if existing is None else max(0, catalog.count - 1)
+    plan = plan_capacity(
+        total_storage_bytes=total,
+        registered_sensors=counted,
+        topic_retention_bytes=retention,
+        safety_ratio=catalog.safety_ratio,
+    )
+    if existing is None and plan.remaining_slots <= 0:
+        raise CapacityExceededError(
+            (
+                f"gateway Kafka capacity full: {plan.registered_sensors}/"
+                f"{plan.max_sensors} sensors "
+                f"(topic cap {retention} bytes, disk {total} bytes, "
+                f"safety {catalog.safety_ratio:.0%})"
+            ),
+            max_sensors=plan.max_sensors,
+            registered_sensors=plan.registered_sensors,
+            topic_retention_bytes=retention,
+            total_storage_bytes=total,
+        )
+    record = catalog.upsert_device(user_id, retention_bytes=retention)
+    _write_kafka_catalog(
+        ssh, paths, catalog, sudo_password=sudo_password
+    )
+    # Apply retention on the local KRaft broker when installed.
+    try:
+        from provisioner.kafka_install import create_or_update_topic, kafka_present
+
+        if kafka_present(ssh):  # type: ignore[arg-type]
+            create_or_update_topic(
+                ssh,  # type: ignore[arg-type]
+                topic=record.topic,
+                retention_bytes=record.retention_bytes,
+            )
+    except Exception:
+        # Catalog still reserved; broker sync can retry on next provision/register.
+        pass
+    return catalog, {
+        "kafka_topic": record.topic,
+        "kafka_retention_bytes": record.retention_bytes,
+        "kafka_capacity": {
+            "total_storage_bytes": plan.total_storage_bytes,
+            "topic_retention_bytes": plan.topic_retention_bytes,
+            "safety_ratio": plan.safety_ratio,
+            "budget_bytes": plan.budget_bytes,
+            "max_sensors": plan.max_sensors,
+            "registered_sensors": catalog.count,
+            "remaining_slots": max(0, plan.max_sensors - catalog.count),
+        },
+    }
+
+
+def _sudo(
+    ssh: "SSHClient",
+    command: str,
+    *,
+    sudo_password: str | None = None,
+    timeout: float | None = 60.0,
+) -> "CommandResult":
+    """Run ``command`` as root via sudo (password on stdin when provided)."""
+    quoted = shell_quote(command)
+    if sudo_password:
+        return ssh.run(
+            f"sudo -S -p '' -- sh -c {quoted}",
+            timeout=timeout,
+            stdin=sudo_password,
+        )
+    return ssh.run(f"sudo -n -- sh -c {quoted}", timeout=timeout)
+
+
+def _login_owner(ssh: "SSHClient") -> str:
+    """Resolve ``user:group`` for the SSH login (not root under sudo sh -c)."""
+    who = ssh.run(
+        "printf '%s:%s\\n' \"$(id -un)\" \"$(id -gn)\"",
+        timeout=15.0,
+    )
+    owner = (who.stdout or "").strip().splitlines()
+    if who.exit_code == 0 and owner and ":" in owner[0]:
+        return owner[0].strip()
+    return "root:root"
+
+
+def _ensure_data_subdir_writable(
+    ssh: "SSHClient",
+    directory: str,
+    *,
+    sudo_password: str | None = None,
+) -> str | None:
+    """mkdir ``directory`` and chown to the SSH login user.
+
+    Returns an error message on failure, or ``None`` on success.
+    ``/var/lib/iot-gateway-agent`` subdirs are often root-owned after Install,
+    so SFTP atomic writes (``.tmp.*`` beside the target) raise Errno 13.
+    """
+    owner = _login_owner(ssh)
+    result = _sudo(
+        ssh,
+        f"mkdir -p {shell_quote(directory)} && "
+        f"chown -R {shell_quote(owner)} {shell_quote(directory)}",
+        sudo_password=sudo_password,
+        timeout=30.0,
+    )
+    if result.exit_code != 0:
+        return (result.stderr or result.stdout or "").strip()[:300] or (
+            f"failed to prepare {directory}"
+        )
+    return None
+
+
+def _backup_kafka_catalog(
+    ssh: "SSHClient",
+    paths: GatewayPaths,
+    *,
+    sudo_password: str | None = None,
+) -> str | None:
+    """Backup topics.json beside itself when writable; else under ``/tmp``."""
+    if not ssh.exists(paths.kafka_topics_catalog):
+        return None
+    _ensure_data_subdir_writable(
+        ssh, paths.kafka_dir, sudo_password=sudo_password
+    )
+    try:
+        return ssh.backup(paths.kafka_topics_catalog)
+    except (OSError, IOError, PermissionError):
+        pass
+    content = ssh.read_text(paths.kafka_topics_catalog)
+    bak = (
+        f"/tmp/iotgw-bak-kafka-topics."
+        f"{int(time.time())}.{secrets.token_hex(3)}"
+    )
+    body = content if content.endswith("\n") else content + "\n"
+    ssh.write_text(bak, body, mode=0o644)
+    return bak
+
+
+def _read_mosquitto_secret(
+    ssh: "SSHClient",
+    path: str,
+    *,
+    sudo_password: str | None = None,
+) -> str:
+    """Read ACL/passwords; fall back to ``sudo cat`` when SFTP is denied."""
+    try:
+        return ssh.read_text(path)
+    except (OSError, IOError, PermissionError):
+        pass
+    result = _sudo(
+        ssh,
+        f"cat {shell_quote(path)}",
+        sudo_password=sudo_password,
+        timeout=30.0,
+    )
+    if result.exit_code != 0:
+        err = (result.stderr or result.stdout or "").strip()[:200]
+        raise PermissionError(
+            f"cannot read {path}: {err or 'permission denied'}"
+        )
+    return result.stdout or ""
+
+
+def _write_mosquitto_secret(
+    ssh: "SSHClient",
+    path: str,
+    content: str,
+    *,
+    sudo_password: str | None = None,
+) -> None:
+    """Install ACL/passwords via /tmp + sudo mv (same pattern as Install).
+
+    Day-2 SFTP as the SSH login user fails with ``[Errno 13] Permission denied``
+    after Install chowns these files to ``mosquitto:mosquitto``.
+    """
+    body = content if content.endswith("\n") else content + "\n"
+    token = secrets.token_hex(8)
+    remote_tmp = f"/tmp/iotgw-mosq-{PurePosixPath(path).name}-{token}"
+    ssh.write_text(remote_tmp, body, mode=0o600)
+    result = _sudo(
+        ssh,
+        f"mv {shell_quote(remote_tmp)} {shell_quote(path)} && "
+        f"chmod 600 {shell_quote(path)} && "
+        f"chown mosquitto:mosquitto {shell_quote(path)}",
+        sudo_password=sudo_password,
+        timeout=30.0,
+    )
+    if result.exit_code != 0:
+        ssh.run(f"rm -f {shell_quote(remote_tmp)}")
+        err = (result.stderr or result.stdout or "").strip()[:300]
+        raise PermissionError(
+            f"cannot write {path} via sudo: {err or 'permission denied'}"
+        )
+
+
+def _backup_mosquitto_secret(
+    ssh: "SSHClient",
+    path: str,
+    *,
+    sudo_password: str | None = None,
+) -> str:
+    """Copy ``path`` beside itself when writable; otherwise backup under ``/tmp``."""
+    try:
+        return ssh.backup(path)
+    except (OSError, IOError, PermissionError):
+        pass
+    content = _read_mosquitto_secret(ssh, path, sudo_password=sudo_password)
+    bak = (
+        f"/tmp/iotgw-bak-{PurePosixPath(path).name}."
+        f"{int(time.time())}.{secrets.token_hex(3)}"
+    )
+    body = content if content.endswith("\n") else content + "\n"
+    ssh.write_text(bak, body, mode=0o600)
+    return bak
+
+
+def _restore_mosquitto_secret(
+    ssh: "SSHClient",
+    path: str,
+    bak_path: str,
+    *,
+    sudo_password: str | None = None,
+) -> None:
+    """Restore a Mosquitto secret from ``bak_path`` (sidecar or /tmp)."""
+    try:
+        ssh.restore_backup(path, bak_path)
+        _chmod_mosquitto_secrets(ssh, path, sudo_password=sudo_password)
+        return
+    except (OSError, IOError, PermissionError):
+        pass
+    content = ssh.read_text(bak_path)
+    _write_mosquitto_secret(
+        ssh, path, content, sudo_password=sudo_password
+    )
+
+
+def _chmod_mosquitto_secrets(
+    ssh: "SSHClient",
+    paths_or_file: GatewayPaths | str,
+    *,
+    sudo_password: str | None = None,
+) -> None:
+    """Best-effort ``chmod 600`` + ``chown mosquitto`` via sudo."""
+    if isinstance(paths_or_file, str):
+        targets = [paths_or_file]
+    else:
+        targets = [paths_or_file.passwords, paths_or_file.acl]
+    quoted = " ".join(shell_quote(p) for p in targets)
+    _sudo(
+        ssh,
+        f"chmod 600 {quoted} && "
+        f"chown mosquitto:mosquitto {quoted} 2>/dev/null || true",
+        sudo_password=sudo_password,
+        timeout=30.0,
     )
 
 
@@ -69,20 +429,25 @@ def _restore_backups(
     *,
     bak_acl: str | None = None,
     bak_pw: str | None = None,
-    bak_ips: str | None = None,
     paths: GatewayPaths,
+    sudo_password: str | None = None,
 ) -> None:
-    if bak_ips:
-        ssh.restore_backup(paths.allowed_ips, bak_ips)
     if bak_pw:
-        ssh.restore_backup(paths.passwords, bak_pw)
+        _restore_mosquitto_secret(
+            ssh, paths.passwords, bak_pw, sudo_password=sudo_password
+        )
     if bak_acl:
-        ssh.restore_backup(paths.acl, bak_acl)
+        _restore_mosquitto_secret(
+            ssh, paths.acl, bak_acl, sudo_password=sudo_password
+        )
 
 
 def _cert_fields(
     material: ClientKeyMaterial,
     signed: SignedClientCert | None,
+    *,
+    crypto_json: dict[str, Any] | None = None,
+    schema_json: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if signed is None:
         return {
@@ -105,6 +470,8 @@ def _cert_fields(
             ca_crt_pem=signed.ca_crt_pem,
             client_crt_pem=signed.client_crt_pem,
             client_key_pem=material.private_key_pem,
+            crypto_json=crypto_json,
+            schema_json=schema_json,
         ),
     }
 
@@ -118,20 +485,34 @@ def register_device(
     topic_rw: str | None = None,
     topic_r: str | None = None,
     install_root: str = DEFAULT_INSTALL_ROOT,
+    data_dir: str | None = None,
     ca_passphrase: str,
     cert_days: int = 730,
     reject_default_admin_passphrase: bool = True,
     key_material: ClientKeyMaterial | None = None,
+    topic_retention_bytes: int | None = None,
+    total_storage_bytes: int | None = None,
+    crypto_profile: str = "v1-psk",
+    schema_id: str = "default",
+    schema: dict[str, Any] | None = None,
+    provision_crypto: bool = True,
+    also_fake_crypto_copy: bool = False,
+    sudo_password: str | None = None,
 ) -> RegisterResult:
-    """Register MQTT user: ACL upsert + hashed passwd + allow-list IP + CSR/sign.
+    """Register MQTT user + Kafka topic: ACL upsert + hashed passwd + CSR/sign.
 
-    Compensating restores on failure through step 5. After mosquitto restart,
-    reload failures return ``ok=True, status="degraded"`` without rolling back
-    live ACL/password files.
+    Before Mosquitto changes, reserves a retention-capped Kafka topic for the
+    sensor when capacity remains (70% of gateway disk / per-topic cap).
+    Compensating restores on failure through CSR sign. After Mosquitto reload,
+    failures return ``ok=True, status="degraded"`` without rolling back live
+    ACL/password files. ``ip`` is validated for registry metadata only (no
+    HAProxy allow-list on the packaged agent).
     """
-    bak_acl = bak_pw = bak_ips = None
+    bak_acl = bak_pw = None
+    bak_kafka = None
     signed: SignedClientCert | None = None
-    paths = _paths(install_root)
+    paths = _paths(install_root, data_dir)
+    kafka_meta: dict[str, Any] = {}
 
     try:
         user_id = validate_user_id(user_id)
@@ -140,49 +521,127 @@ def register_device(
             topic_rw = validate_topic(topic_rw)
         if topic_r:
             topic_r = validate_topic(topic_r)
+        # Envelope v1 needs env/key + env/data write ACL; expand narrow process
+        # topics to sensors/{id}/# (logical publish topic stays elsewhere).
+        from actions.device_crypto import envelope_acl_topic
+
+        topic_rw = envelope_acl_topic(
+            user_id, topic_rw, crypto_profile=crypto_profile or "v1-psk"
+        )
+        if topic_rw:
+            topic_rw = validate_topic(topic_rw)
 
         hash_line = hash_password_line(user_id, password)
         zeroize_str(password)
 
         material = key_material or generate_client_key_and_csr(cn=user_id)
 
-        # 1 Backup
-        bak_acl = ssh.backup(paths.acl)
-        bak_pw = ssh.backup(paths.passwords)
-        bak_ips = ssh.backup(paths.allowed_ips)
+        # 0 Kafka topic slot (storage-capped) — fail closed before MQTT writes.
+        # kafka/ is often root-owned; chown before SFTP backup/write (Errno 13).
+        catalog_before = _read_kafka_catalog(ssh, paths)
+        try:
+            bak_kafka = _backup_kafka_catalog(
+                ssh, paths, sudo_password=sudo_password
+            )
+            _, kafka_meta = _ensure_kafka_topic_slot(
+                ssh,
+                paths,
+                user_id=user_id,
+                topic_retention_bytes=topic_retention_bytes,
+                total_storage_bytes=total_storage_bytes,
+                sudo_password=sudo_password,
+            )
+        except CapacityExceededError as exc:
+            return RegisterResult(
+                ok=False,
+                status="failed",
+                message=str(exc),
+                details={
+                    "user_id": user_id,
+                    "ip": ip,
+                    "kafka_capacity": {
+                        "max_sensors": exc.max_sensors,
+                        "registered_sensors": exc.registered_sensors,
+                        "topic_retention_bytes": exc.topic_retention_bytes,
+                        "total_storage_bytes": exc.total_storage_bytes,
+                    },
+                },
+            )
+
+        def _restore_kafka() -> None:
+            if bak_kafka:
+                try:
+                    ssh.restore_backup(paths.kafka_topics_catalog, bak_kafka)
+                except (OSError, IOError, PermissionError):
+                    content = ssh.read_text(bak_kafka)
+                    _write_kafka_catalog(
+                        ssh,
+                        paths,
+                        TopicCatalog.from_json(content),
+                        sudo_password=sudo_password,
+                    )
+            else:
+                _write_kafka_catalog(
+                    ssh,
+                    paths,
+                    catalog_before,
+                    sudo_password=sudo_password,
+                )
+
+        # 1 Backup (SFTP when writable; else /tmp via sudo cat)
+        bak_acl = _backup_mosquitto_secret(
+            ssh, paths.acl, sudo_password=sudo_password
+        )
+        bak_pw = _backup_mosquitto_secret(
+            ssh, paths.passwords, sudo_password=sudo_password
+        )
 
         # 2 ACL upsert (replace block if user already exists)
         try:
             acl = fileops.upsert_user_acl(
-                ssh.read_text(paths.acl),
+                _read_mosquitto_secret(
+                    ssh, paths.acl, sudo_password=sudo_password
+                ),
                 user_id,
                 topic_rw=topic_rw,
                 topic_r=topic_r,
             )
-            ssh.write_text(paths.acl, acl, mode=0o600)
+            _write_mosquitto_secret(
+                ssh, paths.acl, acl, sudo_password=sudo_password
+            )
         except Exception:
-            _restore_backups(ssh, bak_acl=bak_acl, paths=paths)
+            _restore_backups(
+                ssh,
+                bak_acl=bak_acl,
+                paths=paths,
+                sudo_password=sudo_password,
+            )
+            _restore_kafka()
             raise
 
         # 3 Password hash line
         try:
-            pw = fileops.merge_password_line(ssh.read_text(paths.passwords), hash_line)
-            ssh.write_text(paths.passwords, pw, mode=0o600)
-        except Exception:
-            _restore_backups(ssh, bak_acl=bak_acl, bak_pw=bak_pw, paths=paths)
-            raise
-
-        # 4 Allow-list
-        try:
-            ips = fileops.add_allowlist_ips(ssh.read_text(paths.allowed_ips), [ip])
-            ssh.write_text(paths.allowed_ips, ips, mode=0o644)
+            pw = fileops.merge_password_line(
+                _read_mosquitto_secret(
+                    ssh, paths.passwords, sudo_password=sudo_password
+                ),
+                hash_line,
+            )
+            _write_mosquitto_secret(
+                ssh, paths.passwords, pw, sudo_password=sudo_password
+            )
         except Exception:
             _restore_backups(
-                ssh, bak_acl=bak_acl, bak_pw=bak_pw, bak_ips=bak_ips, paths=paths
+                ssh,
+                bak_acl=bak_acl,
+                bak_pw=bak_pw,
+                paths=paths,
+                sudo_password=sudo_password,
             )
+            _restore_kafka()
             raise
 
-        # 5 CSR sign
+        # 4 CSR sign (sudo: ca.key / ca.srl are mosquitto-owned after Install)
         try:
             signed = sign_csr_on_gateway(
                 ssh,
@@ -191,45 +650,83 @@ def register_device(
                 ca_passphrase,
                 days=cert_days,
                 reject_default_admin_passphrase=reject_default_admin_passphrase,
+                sudo_password=sudo_password,
             )
         except Exception:
             _restore_backups(
-                ssh, bak_acl=bak_acl, bak_pw=bak_pw, bak_ips=bak_ips, paths=paths
+                ssh,
+                bak_acl=bak_acl,
+                bak_pw=bak_pw,
+                paths=paths,
+                sudo_password=sudo_password,
             )
+            _restore_kafka()
             raise
 
-        _chmod_mosquitto_secrets(ssh, paths)
-        cert_kw = _cert_fields(material, signed)
-        backups = {"acl": bak_acl, "passwords": bak_pw, "allowed_ips": bak_ips}
+        _chmod_mosquitto_secrets(ssh, paths, sudo_password=sudo_password)
 
-        # 6 Restart mosquitto — files stay; do not roll back on failure.
+        crypto_meta: dict[str, Any] = {}
+        crypto_json: dict[str, Any] | None = None
+        schema_json: dict[str, Any] | None = None
+        if provision_crypto:
+            try:
+                # crypto/ and schemas/ are root-owned after Install; chown first.
+                _ensure_data_subdir_writable(
+                    ssh,
+                    f"{paths.data_dir}/crypto/devices",
+                    sudo_password=sudo_password,
+                )
+                _ensure_data_subdir_writable(
+                    ssh,
+                    f"{paths.data_dir}/schemas",
+                    sudo_password=sudo_password,
+                )
+                if also_fake_crypto_copy:
+                    _ensure_data_subdir_writable(
+                        ssh,
+                        f"{paths.data_dir}/fake/{user_id}",
+                        sudo_password=sudo_password,
+                    )
+                provisioned = provision_device_crypto(
+                    ssh,
+                    user_id,
+                    profile=crypto_profile,
+                    schema_id=schema_id or "default",
+                    schema=schema,
+                    install_root=install_root,
+                    data_dir=paths.data_dir,
+                    also_fake_copy=also_fake_crypto_copy,
+                )
+                crypto_json = provisioned.get("secrets")
+                schema_json = dict(schema) if isinstance(schema, dict) else dict(DEFAULT_SCHEMA)
+                schema_json["schema_id"] = provisioned.get("schema_id") or schema_id or "default"
+                crypto_meta = {
+                    "crypto_profile": provisioned.get("profile"),
+                    "schema_id": provisioned.get("schema_id"),
+                    "crypto_path": provisioned.get("crypto_path"),
+                }
+            except Exception as exc:  # noqa: BLE001
+                crypto_meta = {"crypto_error": str(exc)}
+
+        cert_kw = _cert_fields(
+            material, signed, crypto_json=crypto_json, schema_json=schema_json
+        )
+        backups = {"acl": bak_acl, "passwords": bak_pw, "kafka": bak_kafka}
+
+        # 5 Reload mosquitto — files stay; do not roll back on failure.
         try:
-            restart_mosquitto(ssh, paths)
+            mosq_mode = reload_mosquitto(ssh, sudo_password=sudo_password)
         except Exception as exc:
             return RegisterResult(
                 ok=True,
                 status="degraded",
-                message=f"files written but mosquitto restart failed: {exc}",
-                details={"user_id": user_id, "ip": ip, "backups": backups},
-                **cert_kw,
-            )
-
-        # 7 HAProxy reload — do not roll back mosquitto-live files.
-        try:
-            haproxy_mode = reload_haproxy(ssh, paths)
-        except Exception as exc:
-            return RegisterResult(
-                ok=True,
-                status="degraded",
-                message=(
-                    "ACL live, allow-list may be stale until haproxy reload: "
-                    f"{exc}"
-                ),
+                message=f"files written but mosquitto reload failed: {exc}",
                 details={
                     "user_id": user_id,
                     "ip": ip,
-                    "haproxy": "failed",
                     "backups": backups,
+                    **kafka_meta,
+                    **crypto_meta,
                 },
                 **cert_kw,
             )
@@ -241,8 +738,10 @@ def register_device(
             details={
                 "user_id": user_id,
                 "ip": ip,
-                "haproxy": haproxy_mode,
+                "mosquitto": mosq_mode,
                 "backups": backups,
+                **kafka_meta,
+                **crypto_meta,
             },
             **cert_kw,
         )
@@ -251,8 +750,46 @@ def register_device(
             ok=False,
             status="failed",
             message=str(exc),
-            details={"user_id": user_id, "ip": ip},
+            details={"user_id": user_id, "ip": ip, **kafka_meta},
         )
+
+
+def reissue_device_cert(
+    ssh: "SSHClient",
+    *,
+    user_id: str,
+    ca_passphrase: str,
+    install_root: str = DEFAULT_INSTALL_ROOT,
+    data_dir: str | None = None,
+    cert_days: int = 730,
+    reject_default_admin_passphrase: bool = True,
+    key_material: ClientKeyMaterial | None = None,
+    sudo_password: str | None = None,
+) -> RegisterResult:
+    """Sign a fresh client cert for an existing device (no ACL/password changes)."""
+    paths = _paths(install_root, data_dir)
+    try:
+        user_id = validate_user_id(user_id)
+        material = key_material or generate_client_key_and_csr(cn=user_id)
+        signed = sign_csr_on_gateway(
+            ssh,
+            paths,
+            material.csr_pem,
+            ca_passphrase,
+            days=cert_days,
+            reject_default_admin_passphrase=reject_default_admin_passphrase,
+            sudo_password=sudo_password,
+        )
+        cert_kw = _cert_fields(material, signed)
+        return RegisterResult(
+            ok=True,
+            status="ok",
+            message="client certificate reissued",
+            details={"user_id": user_id},
+            **cert_kw,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return RegisterResult(ok=False, status="failed", message=str(exc))
 
 
 def update_acl(
@@ -264,11 +801,13 @@ def update_acl(
     delete_rw: list[str] | str | None = None,
     delete_r: list[str] | str | None = None,
     install_root: str = DEFAULT_INSTALL_ROOT,
+    data_dir: str | None = None,
+    sudo_password: str | None = None,
 ) -> PlaybookResult:
-    """Port of update_acl.yaml."""
+    """Update topics for an existing Mosquitto ACL user block."""
     try:
         user_id = validate_user_id(user_id)
-        paths = _paths(install_root)
+        paths = _paths(install_root, data_dir)
 
         def _list(v: list[str] | str | None) -> list[str]:
             if v is None:
@@ -280,9 +819,13 @@ def update_acl(
         add_rw_l, add_r_l = _list(add_rw), _list(add_r)
         del_rw_l, del_r_l = _list(delete_rw), _list(delete_r)
 
-        bak = ssh.backup(paths.acl)
+        bak = _backup_mosquitto_secret(
+            ssh, paths.acl, sudo_password=sudo_password
+        )
         try:
-            content = ssh.read_text(paths.acl)
+            content = _read_mosquitto_secret(
+                ssh, paths.acl, sudo_password=sudo_password
+            )
             updated = fileops.update_user_acl(
                 content,
                 user_id,
@@ -291,66 +834,21 @@ def update_acl(
                 delete_rw=del_rw_l,
                 delete_r=del_r_l,
             )
-            ssh.write_text(paths.acl, updated, mode=0o600)
-            _chmod_mosquitto_secrets(ssh, paths)
-            restart_mosquitto(ssh, paths)
+            _write_mosquitto_secret(
+                ssh, paths.acl, updated, sudo_password=sudo_password
+            )
+            _chmod_mosquitto_secrets(ssh, paths, sudo_password=sudo_password)
+            mosq_mode = reload_mosquitto(ssh, sudo_password=sudo_password)
             return PlaybookResult(
                 ok=True,
                 message="ACL updated",
-                details={"user_id": user_id, "backup": bak},
+                details={"user_id": user_id, "backup": bak, "mosquitto": mosq_mode},
             )
         except Exception:
             try:
-                ssh.restore_backup(paths.acl, bak)
-            except Exception:
-                pass
-            raise
-    except Exception as exc:
-        return PlaybookResult(ok=False, status="failed", message=str(exc))
-
-
-def update_allowlist_ips(
-    ssh: "SSHClient",
-    *,
-    add_ips: list[str] | str | None = None,
-    remove_ips: list[str] | str | None = None,
-    remove_all: bool = False,
-    install_root: str = DEFAULT_INSTALL_ROOT,
-) -> PlaybookResult:
-    """Port of update_device_ip.yaml — HUP/restart, never down -v."""
-    paths = _paths(install_root)
-
-    def _ips(v: list[str] | str | None) -> list[str]:
-        if v is None:
-            return []
-        raw = split_csv(v) if isinstance(v, str) else list(v)
-        return [validate_ip_or_cidr(x) for x in raw]
-
-    try:
-        add_l, rem_l = _ips(add_ips), _ips(remove_ips)
-        if not remove_all and not add_l and not rem_l:
-            return PlaybookResult(ok=True, message="no allow-list changes")
-
-        bak = ssh.backup(paths.allowed_ips)
-        try:
-            content = ssh.read_text(paths.allowed_ips)
-            if remove_all:
-                content = fileops.clear_allowlist(content)
-            else:
-                if rem_l:
-                    content = fileops.remove_allowlist_ips(content, rem_l)
-                if add_l:
-                    content = fileops.add_allowlist_ips(content, add_l)
-            ssh.write_text(paths.allowed_ips, content, mode=0o644)
-            mode = reload_haproxy(ssh, paths)
-            return PlaybookResult(
-                ok=True,
-                message="allow-list updated",
-                details={"haproxy": mode, "backup": bak},
-            )
-        except Exception:
-            try:
-                ssh.restore_backup(paths.allowed_ips, bak)
+                _restore_mosquitto_secret(
+                    ssh, paths.acl, bak, sudo_password=sudo_password
+                )
             except Exception:
                 pass
             raise
@@ -365,63 +863,73 @@ def unregister_device(
     ip: str | None = None,
     remove_ip: bool = False,
     install_root: str = DEFAULT_INSTALL_ROOT,
+    data_dir: str | None = None,
+    sudo_password: str | None = None,
 ) -> PlaybookResult:
-    """Remove ACL block + password line; optionally remove IP.
+    """Remove ACL block + password line + Kafka topic catalog entry.
 
-    ``remove_ip=True`` is unsafe without a registry/shared-IP check — the
-    caller must confirm no other device shares ``ip``. Default is False.
+    ``remove_ip`` is retained for API compatibility; the packaged agent has no
+    HAProxy allow-list file, so IP removal is a no-op for remote files.
     """
-    paths = _paths(install_root)
-    bak_acl = bak_pw = bak_ips = None
-    mosquitto_restarted = False
+    paths = _paths(install_root, data_dir)
+    bak_acl = bak_pw = bak_kafka = None
+    mosquitto_reloaded = False
+    removed_topic: str | None = None
 
     try:
         user_id = validate_user_id(user_id)
         if ip is not None:
             ip = validate_ip_or_cidr(ip)
 
-        bak_acl = ssh.backup(paths.acl)
-        bak_pw = ssh.backup(paths.passwords)
-        bak_ips = ssh.backup(paths.allowed_ips) if remove_ip and ip else None
+        bak_acl = _backup_mosquitto_secret(
+            ssh, paths.acl, sudo_password=sudo_password
+        )
+        bak_pw = _backup_mosquitto_secret(
+            ssh, paths.passwords, sudo_password=sudo_password
+        )
+        bak_kafka = _backup_kafka_catalog(
+            ssh, paths, sudo_password=sudo_password
+        )
 
-        acl = fileops.remove_user_acl(ssh.read_text(paths.acl), user_id)
-        ssh.write_text(paths.acl, acl, mode=0o600)
+        acl = fileops.remove_user_acl(
+            _read_mosquitto_secret(
+                ssh, paths.acl, sudo_password=sudo_password
+            ),
+            user_id,
+        )
+        _write_mosquitto_secret(
+            ssh, paths.acl, acl, sudo_password=sudo_password
+        )
 
-        pw = fileops.remove_password_user(ssh.read_text(paths.passwords), user_id)
-        ssh.write_text(paths.passwords, pw, mode=0o600)
+        pw = fileops.remove_password_user(
+            _read_mosquitto_secret(
+                ssh, paths.passwords, sudo_password=sudo_password
+            ),
+            user_id,
+        )
+        _write_mosquitto_secret(
+            ssh, paths.passwords, pw, sudo_password=sudo_password
+        )
 
-        if remove_ip and ip:
-            ips = fileops.remove_allowlist_ips(ssh.read_text(paths.allowed_ips), [ip])
-            ssh.write_text(paths.allowed_ips, ips, mode=0o644)
-
-        _chmod_mosquitto_secrets(ssh, paths)
-        restart_mosquitto(ssh, paths)
-        mosquitto_restarted = True
-
-        haproxy_mode = None
-        if remove_ip and ip:
+        catalog = _read_kafka_catalog(ssh, paths)
+        removed = catalog.remove_device(user_id)
+        if removed is not None:
+            removed_topic = removed.topic
+            _write_kafka_catalog(
+                ssh, paths, catalog, sudo_password=sudo_password
+            )
             try:
-                haproxy_mode = reload_haproxy(ssh, paths)
-            except Exception as exc:
-                # Mosquitto already dropped the user — do not restore ACL/passwd.
-                return PlaybookResult(
-                    ok=True,
-                    status="degraded",
-                    message=(
-                        "user removed from mosquitto; allow-list may be stale "
-                        f"until haproxy reload: {exc}"
-                    ),
-                    details={
-                        "user_id": user_id,
-                        "removed_ip": ip,
-                        "haproxy": "failed",
-                        "backups": {
-                            "acl": bak_acl,
-                            "passwords": bak_pw,
-                            "allowed_ips": bak_ips,
-                        },
-                    },
-                )
+                from provisioner.kafka_install import delete_topic, kafka_present
+
+                if kafka_present(ssh):  # type: ignore[arg-type]
+                    delete_topic(ssh, topic=removed_topic)  # type: ignore[arg-type]
+            except Exception:
+                # Catalog already updated; broker delete can retry on next sync.
+                pass
+
+        _chmod_mosquitto_secrets(ssh, paths, sudo_password=sudo_password)
+        mosq_mode = reload_mosquitto(ssh, sudo_password=sudo_password)
+        mosquitto_reloaded = True
 
         return PlaybookResult(
             ok=True,
@@ -429,26 +937,32 @@ def unregister_device(
             details={
                 "user_id": user_id,
                 "removed_ip": ip if remove_ip else None,
-                "haproxy": haproxy_mode,
+                "mosquitto": mosq_mode,
+                "kafka_topic_removed": removed_topic,
                 "backups": {
                     "acl": bak_acl,
                     "passwords": bak_pw,
-                    "allowed_ips": bak_ips,
+                    "kafka": bak_kafka,
                 },
             },
         )
     except Exception as exc:
-        if not mosquitto_restarted:
+        if not mosquitto_reloaded:
             try:
                 _restore_backups(
                     ssh,
                     bak_acl=bak_acl,
                     bak_pw=bak_pw,
-                    bak_ips=bak_ips,
                     paths=paths,
+                    sudo_password=sudo_password,
                 )
             except Exception:
                 pass
+            if bak_kafka:
+                try:
+                    ssh.restore_backup(paths.kafka_topics_catalog, bak_kafka)
+                except Exception:
+                    pass
             return PlaybookResult(ok=False, status="failed", message=str(exc))
         return PlaybookResult(
             ok=True,
@@ -462,9 +976,10 @@ def clear_logs(
     ssh: "SSHClient",
     *,
     install_root: str = DEFAULT_INSTALL_ROOT,
+    data_dir: str | None = None,
 ) -> PlaybookResult:
-    """Truncate mosquitto, nodered, haproxy, gateway-state, ids-alerts logs."""
-    paths = _paths(install_root)
+    """Truncate agent-relevant Mosquitto and sensor data logs."""
+    paths = _paths(install_root, data_dir)
     truncated: list[str] = []
     errors: list[str] = []
     for path in paths.log_paths():

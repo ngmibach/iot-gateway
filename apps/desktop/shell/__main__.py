@@ -18,7 +18,7 @@ import sys
 
 from . import detect
 from .launcher import ProcessManager, wait_http
-from .paths import CONTROL_HOST, CONTROL_PORT, STREAMLIT_PORT, WIZARD_PORT
+from .paths import CONTROL_HOST, CONTROL_PORT, WIZARD_PORT
 from .wizard_server import run_forever
 
 
@@ -59,7 +59,26 @@ def _run_control_service() -> int:
     return 0
 
 
+def _ensure_windows_cwd() -> None:
+    """Avoid ``\\\\wsl.localhost`` UNC cwd so ``open("/proc/…")`` and tools stay native."""
+    if os.name != "nt":
+        return
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    unc = cwd.startswith("\\\\") or cwd.lower().startswith("//wsl")
+    if not unc:
+        return
+    target = os.environ.get("APPDATA") or os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    try:
+        os.chdir(target)
+    except OSError:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_windows_cwd()
     raw = list(sys.argv[1:] if argv is None else argv)
     if "--run-control-service" in raw:
         return _run_control_service()
@@ -79,14 +98,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Start control-service (:9137) before wizard (native Monitoring default)",
     )
     parser.add_argument(
-        "--with-streamlit",
-        action="store_true",
-        help="Also start Streamlit (:8501); off by default in Phase-1",
-    )
-    parser.add_argument(
         "--detect-only",
         action="store_true",
-        help="Print Docker/WSL detection JSON and exit",
+        help="Print environment detection JSON and exit",
     )
     parser.add_argument(
         "--run-control-service",
@@ -114,7 +128,6 @@ def main(argv: list[str] | None = None) -> int:
             host=args.host,
             port=args.port,
             start_control=True,
-            with_streamlit=args.with_streamlit,
         )
 
     mgr: ProcessManager | None = None
@@ -126,26 +139,13 @@ def main(argv: list[str] | None = None) -> int:
             mgr.stop_all()
             return 1
         print(f"control-service ready at {ctrl.url}")
-        if args.with_streamlit:
-            try:
-                st = mgr.start_streamlit()
-                if wait_http(st.url, timeout=90):
-                    print(f"streamlit ready at {st.url}")
-                else:
-                    print(
-                        "streamlit did not become ready (wizard still usable)",
-                        file=sys.stderr,
-                    )
-            except FileNotFoundError as e:
-                print(f"streamlit skip: {e}", file=sys.stderr)
 
     print(
         f"Setup Wizard → http://{args.host}:{args.port}/wizard.html\n"
         f"Actions      → http://{args.host}:{args.port}/actions.html\n"
         f"Monitoring   → http://{args.host}:{args.port}/monitoring.html\n"
         f"Control API  → http://{CONTROL_HOST}:{CONTROL_PORT}\n"
-        f"Streamlit    → http://{CONTROL_HOST}:{STREAMLIT_PORT} (optional)\n"
-        "Windows: Loki :3100 via guided checklist only; UI ports need localhostForwarding."
+        "Windows: native Loki/Prometheus (no WSL); firewall checklist for :3100 only."
     )
     try:
         run_forever(args.host, args.port, open_browser=not args.no_browser)
