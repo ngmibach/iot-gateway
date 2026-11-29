@@ -1,61 +1,110 @@
 # IoT Gateway Monitor
 
-Cross-platform desktop app to install a local monitoring stack, provision gateway agents over SSH, register sensors, and watch metrics and message activity.
+Desktop app to monitor IoT gateways, register sensors, and watch metrics.
 
-No Docker on the operator PC. No WSL required on Windows. No Docker on the gateway.
-
-| Piece | Role |
-|-------|------|
-| **Desktop app** (Windows `.exe` / Linux AppImage) | Wizard, Gateways, Monitoring, Control Plane, Security, Settings |
-| **Local Loki + Prometheus + Grafana** | App-managed native processes (downloaded once in-UI) |
-| **Gateway agent** | Systemd service: MQTTS ingress, decrypt, Kafka per sensor, metrics, Loki shipper |
-| **Communication** | SSH for control/provision; MQTTS + HTTP for data |
+Works on **Windows** and **Linux**. No Docker and no WSL required.
 
 ---
 
-## Download & run
+## Installation guide
 
-[**GitHub Releases — desktop-latest**](https://github.com/ngmibach/iot-gateway/releases/tag/desktop-latest)
+There are **three ways** to install the app:
 
-| Platform | File | How to run |
-|----------|------|------------|
-| **Windows** | `IoTGatewayMonitor.exe` | Download → double-click (WSL not required). CI Authenticode-signs when signing secrets are set; otherwise SmartScreen/Chrome may block unsigned PyInstaller builds (**More info → Run anyway**). |
-| **Ubuntu / Linux** | `IoTGatewayMonitor-x86_64.AppImage` | `chmod +x` once → double-click |
-
-### First run
-
-1. **Install monitoring** — downloads Loki + Prometheus + Grafana once, then **Open app**.
-2. **Gateways → Registration** — Find gateway (SSH), enter credentials, **Install gateway**.
-3. Use **Monitoring** for Metric / Activities / Control Plane; open **Grafana** from the left nav when you need dashboards.
-
-App data: Linux `~/.local/share/iot-gateway-monitor/`, Windows `%APPDATA%\IoTGatewayMonitor\`.
-
-Full click-paths for every tab: [`docs/UI.md`](docs/UI.md).
+1. [Download from GitHub Releases](#way-1--github-releases-recommended)
+2. [Run the package from this repository](#way-2--from-the-repository-folder)
+3. [Build it yourself](#way-3--build-it-yourself)
 
 ---
 
-## Branches
+### Way 1 — GitHub Releases (recommended)
 
-| Branch | Role |
-|--------|------|
-| **`main`** | Integration + CI workflow |
-| **`linux`** | Push → rebuild AppImage → `desktop-latest` |
-| **`windows`** | Push → rebuild `.exe` → `desktop-latest` |
+#### Step 1 — Open Releases
 
-Shared docs/UI changes ship on `windows` then `linux` (`docs(windows):` / `docs(linux):` or feat/fix pairs), then return to `windows`.
+Go to [github.com/ngmibach/iot-gateway](https://github.com/ngmibach/iot-gateway).
+
+On the right side, click **Tags**.
+
+![Open Releases](assets/install-01-releases.png)
+
+#### Step 2 — Open desktop-latest
+
+Click **desktop-latest**.
+
+![Open desktop-latest](assets/install-02-desktop-latest.png)
+
+#### Step 3 — Show the files
+
+Click **Assets** to expand the download list.
+
+![Expand Assets](assets/install-03-assets.png)
+
+#### Step 4 — Download the package
+
+| Your system | File to download |
+|-------------|------------------|
+| **Windows** | `IoTGatewayMonitor.exe` |
+| **Linux** | `IoTGatewayMonitor-x86_64.AppImage` |
+
+![Download the package](assets/install-04-download.png)
+
+#### Run it
+
+- **Windows:** Right click `IoTGatewayMonitor.exe` and `Run as administrator` to run the app.
+- **Linux:**
+  ```bash
+  chmod +x IoTGatewayMonitor-x86_64.AppImage
+  ./IoTGatewayMonitor-x86_64.AppImage
+  ```
+
+> **Windows tip:** If Windows or the browser blocks the file, choose **Keep** / **More info → Run anyway**.
+
+Direct link: [desktop-latest release](https://github.com/ngmibach/iot-gateway/releases/tag/desktop-latest)
 
 ---
 
-## Documentation
+### Way 2 — From the repository folder
 
-| Doc | Contents |
-|-----|----------|
-| [`docs/architecture.md`](docs/architecture.md) | Mermaid overview: system, monitoring app, gateway, IDS, data path, encryption, operations |
-| [`docs/details.md`](docs/details.md) | Ports, paths, APIs, IDS, Kafka capacity, envelope v1 crypto, fake sensors |
-| [`docs/ids.md`](docs/ids.md) | Gateway IDS architecture, operation, limits, and troubleshooting |
-| [`docs/UI.md`](docs/UI.md) | How to use Wizard and every Monitoring / Gateways / Security / Settings feature |
-| [`docs/AI-PLATFORM-KNOWLEDGE.md`](docs/AI-PLATFORM-KNOWLEDGE.md) | AI/thesis knowledge base: IoT-SecureGate context, architecture, function map, UI, implemented vs planned |
-| [`docs/samples/`](docs/samples/) | Sample payloads (for example Simulate manufacturing JSON) |
+A ready-made Windows package is already in this repo:
+
+`apps/desktop/installation/IoTGatewayMonitor_IDS.exe`
+
+1. Open the repository on your computer.
+2. Go to the folder **`apps/desktop/installation/`**.
+3. Right click **`IoTGatewayMonitor_IDS.exe`** and choose `Run as administrator` to run the app.
+
+![Package inside the repository](assets/install-05-run.png)
+
+---
+
+### Way 3 — Build it yourself
+
+Use this if you want to create a fresh package from source.
+
+**Windows** (Git Bash or similar):
+
+```bash
+./apps/desktop/packaging/build_windows.sh
+```
+
+Output: `apps/desktop/dist/IoTGatewayMonitor.exe`
+
+**Linux:**
+
+```bash
+./apps/desktop/packaging/build_linux_appimage.sh
+```
+
+Output: `apps/desktop/dist/IoTGatewayMonitor-x86_64.AppImage`
+
+Then run the file the same way as in Way 1.
+
+---
+
+### First launch
+
+1. Choose **Install monitoring** (downloads Loki, Prometheus, and Grafana once).
+2. Click **Open app**.
+3. Go to **Gateways → Registration** to find and install a gateway over SSH.
 
 ---
 
@@ -63,10 +112,9 @@ Shared docs/UI changes ship on `windows` then `linux` (`docs(windows):` / `docs(
 
 | Path | Purpose |
 |------|---------|
-| `apps/desktop/` | Packaged UI, wizard shell, Windows/Linux packaging |
-| `apps/control-service/` | FastAPI control plane, provisioner, telemetry, actions |
-| `gateway/agent/` | Monolithic gateway agent (systemd unit + Python package) |
-| `gateway/ids/` | Gateway-only IDS runtime, model assets, config, and systemd unit |
-| `docs/` | Architecture, details, UI guide, samples |
-| `deploy/templates/prometheus.yml` | Scrape template for the agent `/metrics` job |
-)
+| `apps/desktop/` | Desktop UI and packaging |
+| `apps/desktop/installation/` | Prebuilt package you can run directly |
+| `apps/control-service/` | Control plane and provisioner |
+| `gateway/agent/` | Gateway agent service |
+| `gateway/ids/` | Gateway IDS |
+| `assets/` | Screenshots for this guide |
